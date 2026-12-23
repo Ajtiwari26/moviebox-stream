@@ -1,0 +1,36 @@
+import { CanvasRendererBase } from './canvas-base.ts';
+import type { ASSImage } from '../util.ts';
+export declare class WebGPURenderer extends CanvasRendererBase {
+    device: GPUDevice;
+    context: GPUCanvasContext;
+    pipeline: GPURenderPipeline;
+    format: GPUTextureFormat;
+    uniformBuffer: GPUBuffer;
+    uniforms: Float32Array<ArrayBuffer>;
+    uniformsDirty: boolean;
+    bindGroup: GPUBindGroup;
+    bitmapBuffer: GPUBuffer;
+    bitmapCapacity: number;
+    bitmapCursor: number;
+    bitmapCache: Map<string, number>;
+    uploadBuffers: GPUBuffer[];
+    lastFrame?: Promise<void>;
+    instanceBuffer: GPUBuffer;
+    instanceCapacity: number;
+    instanceData: ArrayBuffer;
+    instanceInts: Int32Array;
+    instanceWords: Uint32Array;
+    static isSupported(canvas: OffscreenCanvas): Promise<WebGPURenderer | undefined>;
+    static requestDevice(): Promise<GPUDevice | undefined>;
+    constructor(canvas: OffscreenCanvas, device: GPUDevice);
+    _initDevice(device: GPUDevice): void;
+    setColorConversion(matrix: Float32Array): void;
+    ensureBitmapCapacity(bytes: number): void;
+    ensureInstanceCapacity(count: number): void;
+    reserveBitmaps(images: ASSImage[]): number;
+    render(images: ASSImage[], heap: Uint8Array): Promise<void> | undefined;
+    writeImages(images: ASSImage[], heap: Uint8Array, uploadBuffer: GPUBuffer | undefined, uploadBytes: number): number;
+    acquireUploadBuffer(size: number): GPUBuffer;
+    releaseUploadBuffer(buffer: GPUBuffer): void;
+    destroy(): void;
+}

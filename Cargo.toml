@@ -1,0 +1,13 @@
+# Root Cargo workspace for the MovieBox Web Streaming Studio (/Users/ajaytiwari/Desktop/Projects/stream).
+# Note: vendor/MovieBox-Tui is consumed as a path dependency rather than a workspace member
+# so its package profile stays isolated while carrying small targeted patches for this studio.
+
+[workspace]
+members = ["server"]
+resolver = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

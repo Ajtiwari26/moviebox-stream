@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: moviebox-stream-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "3030"
+      - key: MOVIEBOX_ALLOWED_ORIGINS
+        value: https://flix.deploymate.in
+      - key: MOVIEBOX_API_TOKEN
+        generateValue: true
+      - key: MOVIEBOX_COOKIE_SECURE
+        value: "true"
+      - key: RUST_LOG
+        value: info

@@ -1,0 +1,452 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Loader2 } from "lucide-react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { api } from "../api/client";
+import type {
+  Episode,
+  PreparePlayResponse,
+  StreamOption,
+  SubtitleOption,
+  TitleDetailsResponse,
+} from "../types/api";
+import { NetflixPlayer } from "../components/player/NetflixPlayer";
+
+export function WatchPage() {
+  const { provider = "moviebox", id = "" } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+
+  const tvRelayKey = searchParams.get("tv");
+  const dlId = searchParams.get("dl");
+  const initialTitleParam = searchParams.get("title") ?? "";
+  const releaseKeyParam = searchParams.get("release_key");
+  const seasonParam = Number(searchParams.get("season") ?? searchParams.get("s") ?? "0") || 0;
+  const episodeParam = Number(searchParams.get("episode") ?? searchParams.get("e") ?? "0") || 0;
+  const resumeAtParam = Number(searchParams.get("t") ?? "0") || 0;
+
+  const [titleData, setTitleData] = useState<TitleDetailsResponse | null>(null);
+  const [session, setSession] = useState<PreparePlayResponse | null>(null);
+  const [externalSubtitles, setExternalSubtitles] = useState<SubtitleOption[]>([]);
+  const [embeddedSubtitles, setEmbeddedSubtitles] = useState<SubtitleOption[]>([]);
+  const subtitles = useMemo(
+    () => [...externalSubtitles, ...embeddedSubtitles],
+    [externalSubtitles, embeddedSubtitles],
+  );
+  const [availableStreams, setAvailableStreams] = useState<StreamOption[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [switchingStream, setSwitchingStream] = useState(false);
+  const [switchNotice, setSwitchNotice] = useState<string | null>(null);
+  const [resumeOverrideSecs, setResumeOverrideSecs] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const routeGenRef = useRef(0);
+  const switchNoticeTimerRef = useRef<number | null>(null);
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
+
+  const showSwitchNotice = useCallback((msg: string) => {
+    setSwitchNotice(msg);
+    if (switchNoticeTimerRef.current !== null) {
+      window.clearTimeout(switchNoticeTimerRef.current);
+    }
+    switchNoticeTimerRef.current = window.setTimeout(() => {
+      setSwitchNotice(null);
+      switchNoticeTimerRef.current = null;
+    }, 5000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (switchNoticeTimerRef.current !== null) {
+        window.clearTimeout(switchNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const routeKey = `${provider}::${id}::${tvRelayKey ?? ""}::${dlId ?? ""}::${seasonParam}::${episodeParam}::${initialTitleParam}`;
+
+  useEffect(() => {
+    let cancelled = false;
+    routeGenRef.current += 1;
+    setLoading(true);
+    setError(null);
+    setSwitchingStream(false);
+    setSwitchNotice(null);
+    setResumeOverrideSecs(null);
+    setSession(null);
+    setAvailableStreams([]);
+    setExternalSubtitles([]);
+    setEmbeddedSubtitles([]);
+    setTitleData((prev) =>
+      prev && prev.details.id.provider === provider && prev.details.id.value === id ? prev : null,
+    );
+
+    const qs = searchParamsRef.current;
+    const initReleaseKey = qs.get("release_key");
+    const initStreamFilename = qs.get("stream");
+    const initResumeAt = Number(qs.get("t") ?? "0") || 0;
+
+    const bootstrap = async () => {
+      // Case 1: Live TV stream
+      if (tvRelayKey) {
+        const prep = await api.preparePlay({
+          tv_relay_key: tvRelayKey,
+          title: initialTitleParam || "Live TV",
+        });
+        if (cancelled) {
+          api.stopPlayerSession(prep.session_id);
+          return;
+        }
+        activeSessionIdRef.current = prep.session_id;
+        setSession(prep);
+        setAvailableStreams([]);
+        setExternalSubtitles([]);
+        setEmbeddedSubtitles([]);
+        return;
+      }
+
+      // Case 2: Downloaded offline media
+      if (dlId) {
+        const prep = await api.preparePlay({
+          download_id: dlId,
+          title: initialTitleParam || "Offline Playback",
+          start_secs: initResumeAt,
+        });
+        if (cancelled) {
+          api.stopPlayerSession(prep.session_id);
+          return;
+        }
+        activeSessionIdRef.current = prep.session_id;
+        setSession(prep);
+        setAvailableStreams([]);
+        setExternalSubtitles([]);
+        setEmbeddedSubtitles(prep.embedded_subtitles);
+        return;
+      }
+
+      // Case 3: Catalog Movie or Series Episode — fire preparePlay & getTitle in parallel
+      const titlePromise = api.getTitle(provider, id).then((td) => {
+        if (!cancelled) setTitleData(td);
+        return td;
+      });
+      // Prevent unhandled rejection if fast path succeeds or falls through first
+      titlePromise.catch(() => undefined);
+
+      let fastPrep: PreparePlayResponse | null = null;
+      try {
+        const prep = await api.preparePlay({
+          release_key: initReleaseKey ?? undefined,
+          preferred_stream_filename: initStreamFilename ?? undefined,
+          provider,
+          subject_id: id,
+          title: initialTitleParam || undefined,
+          is_series: seasonParam > 0 || episodeParam > 0,
+          season: seasonParam,
+          episode: episodeParam,
+          start_secs: initResumeAt,
+        });
+        if (cancelled) {
+          api.stopPlayerSession(prep.session_id);
+          return;
+        }
+        fastPrep = prep;
+        activeSessionIdRef.current = prep.session_id;
+        setSession(prep);
+        setEmbeddedSubtitles(prep.embedded_subtitles);
+        setLoading(false);
+      } catch {
+        // Fast path failed (e.g., series needing default season 1 or dub sibling resolution).
+        // Fall back cleanly to full getTitle -> getStreams -> preparePlay flow below.
+        if (cancelled) return;
+      }
+
+      if (fastPrep) {
+        void titlePromise
+          .then(async (td) => {
+            if (cancelled) return;
+            const isSeriesBg = Boolean(
+              td.details.media_type.toLowerCase() === "series" || td.details.seasons.length > 0,
+            );
+            const effSeasonBg = isSeriesBg ? (seasonParam || td.details.seasons[0]?.number || 1) : 0;
+            const effEpisodeBg = isSeriesBg ? (episodeParam || 1) : 0;
+            const sibsBg = td.details.dubs.map((d) => d.subject_id).filter(Boolean);
+
+            const streamRes = await api.getStreams(provider, id, {
+              season: effSeasonBg,
+              episode: effEpisodeBg,
+              siblingIds: sibsBg,
+              isSeries: isSeriesBg,
+            });
+            if (cancelled) return;
+            setAvailableStreams(streamRes.streams);
+            setExternalSubtitles(streamRes.subtitles);
+          })
+          .catch(() => undefined);
+        return;
+      }
+
+      // Full fallback flow
+      const td = await titlePromise;
+      if (cancelled) return;
+      setTitleData(td);
+
+      const isSeriesFb = Boolean(
+        td.details.media_type.toLowerCase() === "series" || td.details.seasons.length > 0,
+      );
+      const effSeasonFb = isSeriesFb ? (seasonParam || td.details.seasons[0]?.number || 1) : 0;
+      const effEpisodeFb = isSeriesFb ? (episodeParam || 1) : 0;
+      const sibsFb = td.details.dubs.map((d) => d.subject_id).filter(Boolean);
+
+      const streamRes = await api.getStreams(provider, id, {
+        season: effSeasonFb,
+        episode: effEpisodeFb,
+        siblingIds: sibsFb,
+        isSeries: isSeriesFb,
+      });
+      if (cancelled) return;
+      setAvailableStreams(streamRes.streams);
+
+      const targetStream =
+        (initReleaseKey && streamRes.streams.find((s) => s.release_key === initReleaseKey)) ??
+        (initStreamFilename && streamRes.streams.find((s) => s.filename === initStreamFilename)) ??
+        streamRes.streams.find((s) => !s.is_preview_sample) ??
+        streamRes.streams[0];
+
+      if (!targetStream) {
+        throw new Error(streamRes.warning ?? "No playable streams found for this episode");
+      }
+
+      const fallbackKeys = streamRes.streams
+        .filter((s) => s.release_key !== targetStream.release_key)
+        .sort((a, b) => Number(a.is_preview_sample) - Number(b.is_preview_sample))
+        .map((s) => s.release_key);
+
+      const resumeSecs =
+        initResumeAt > 0
+          ? initResumeAt
+          : td.resume &&
+              td.resume.season === effSeasonFb &&
+              td.resume.episode === effEpisodeFb &&
+              td.resume.progress_seconds > 10
+            ? td.resume.progress_seconds
+            : 0;
+
+      const prep = await api.preparePlay({
+        release_key: targetStream.release_key,
+        fallback_release_keys: fallbackKeys,
+        preferred_stream_filename: initStreamFilename ?? undefined,
+        provider,
+        subject_id: td.details.id.value,
+        title: td.details.title,
+        cover_url: td.details.poster_url,
+        is_series: isSeriesFb,
+        release_year: td.details.year,
+        season: effSeasonFb,
+        episode: effEpisodeFb,
+        start_secs: resumeSecs,
+      });
+      if (cancelled) {
+        api.stopPlayerSession(prep.session_id);
+        return;
+      }
+
+      activeSessionIdRef.current = prep.session_id;
+      setSession(prep);
+      setExternalSubtitles(streamRes.subtitles);
+      setEmbeddedSubtitles(prep.embedded_subtitles);
+    };
+
+    bootstrap()
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : "Playback preparation failed");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      routeGenRef.current += 1;
+      if (activeSessionIdRef.current) {
+        api.stopPlayerSession(activeSessionIdRef.current);
+        activeSessionIdRef.current = null;
+      }
+    };
+  }, [routeKey, provider, id, tvRelayKey, dlId, seasonParam, episodeParam, initialTitleParam]);
+
+  // Switch stream quality / mirror in-place without unmounting player or dropping subtitles/volume
+  const handleSelectStream = useCallback(
+    async (nextStream: StreamOption, atSecs = 0) => {
+      const td = titleData;
+      if (!td || availableStreams.length === 0) {
+        const qs = new URLSearchParams(searchParamsRef.current);
+        qs.set("release_key", nextStream.release_key);
+        setSearchParams(qs, { replace: true });
+        return;
+      }
+
+      const myGen = routeGenRef.current;
+      const isSeriesNow = Boolean(
+        td.details.media_type.toLowerCase() === "series" || td.details.seasons.length > 0,
+      );
+      const effSeasonNow = isSeriesNow ? (seasonParam || td.details.seasons[0]?.number || 1) : 0;
+      const effEpisodeNow = isSeriesNow ? (episodeParam || 1) : 0;
+      const fallbackKeys = availableStreams
+        .filter((s) => s.release_key !== nextStream.release_key)
+        .sort((a, b) => Number(a.is_preview_sample) - Number(b.is_preview_sample))
+        .map((s) => s.release_key);
+      const targetSecs = atSecs > 1 ? Math.floor(atSecs) : 0;
+
+      setSwitchingStream(true);
+      try {
+        const prep = await api.preparePlay({
+          release_key: nextStream.release_key,
+          fallback_release_keys: fallbackKeys,
+          provider,
+          subject_id: td.details.id.value,
+          title: td.details.title,
+          cover_url: td.details.poster_url,
+          is_series: isSeriesNow,
+          release_year: td.details.year,
+          season: effSeasonNow,
+          episode: effEpisodeNow,
+          start_secs: targetSecs,
+        });
+        if (myGen !== routeGenRef.current) {
+          api.stopPlayerSession(prep.session_id);
+          return;
+        }
+        if (activeSessionIdRef.current && activeSessionIdRef.current !== prep.session_id) {
+          api.stopPlayerSession(activeSessionIdRef.current);
+        }
+        activeSessionIdRef.current = prep.session_id;
+        setEmbeddedSubtitles(prep.embedded_subtitles);
+        setResumeOverrideSecs((prep.resume_position_secs ?? prep.start_offset_secs) || targetSecs);
+        setSession(prep);
+
+        const qs = new URLSearchParams(searchParamsRef.current);
+        qs.set("release_key", prep.active_release_key ?? nextStream.release_key);
+        qs.delete("stream");
+        if (targetSecs > 0) qs.set("t", String(targetSecs));
+        else qs.delete("t");
+        setSearchParams(qs, { replace: true });
+      } catch (err) {
+        if (myGen !== routeGenRef.current) return;
+        const msg = err instanceof Error ? err.message : "Failed to switch quality";
+        if (activeSessionIdRef.current) {
+          showSwitchNotice(`Could not switch quality (${msg}) — keeping current stream`);
+        } else {
+          setError(msg);
+        }
+      } finally {
+        if (myGen === routeGenRef.current) {
+          setSwitchingStream(false);
+        }
+      }
+    },
+    [availableStreams, episodeParam, provider, seasonParam, setSearchParams, showSwitchNotice, titleData],
+  );
+
+  const details = titleData?.details ?? null;
+  const isSeries = details
+    ? details.media_type.toLowerCase() === "series" || details.seasons.length > 0
+    : !tvRelayKey && !dlId && (seasonParam > 0 || episodeParam > 0);
+  const effSeason = isSeries ? (seasonParam || details?.seasons[0]?.number || 1) : 0;
+  const effEpisode = isSeries ? (episodeParam || 1) : 0;
+
+  const flatEpisodes: Episode[] = useMemo(() => {
+    if (!details) return [];
+    return details.seasons.flatMap((s) => s.episodes);
+  }, [details]);
+
+  const { prevEpisode, nextEpisode, currentEpObj } = useMemo(() => {
+    if (!flatEpisodes.length) return { prevEpisode: null, nextEpisode: null, currentEpObj: null };
+    const idx = flatEpisodes.findIndex((e) => e.season === effSeason && e.number === effEpisode);
+    if (idx === -1) return { prevEpisode: null, nextEpisode: flatEpisodes[0] ?? null, currentEpObj: null };
+    return {
+      prevEpisode: idx > 0 ? flatEpisodes[idx - 1] : null,
+      nextEpisode: idx + 1 < flatEpisodes.length ? flatEpisodes[idx + 1] : null,
+      currentEpObj: flatEpisodes[idx],
+    };
+  }, [flatEpisodes, effSeason, effEpisode]);
+
+  if (loading) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-black text-white">
+        <Loader2 className="h-10 w-10 animate-spin text-[#E50914]" />
+        <p className="font-mono-tech text-sm text-[#A1A1AA]">
+          Resolving CDN mirror &amp; initializing stream...
+        </p>
+      </div>
+    );
+  }
+
+  if (error || !session) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-[#0B0B0F] px-6 text-center text-white">
+        <p className="max-w-lg text-lg font-semibold text-red-400">{error ?? "Stream unavailable"}</p>
+        <button
+          type="button"
+          onClick={() => navigate(-1)}
+          className="inline-flex items-center gap-2 rounded-xl bg-white/10 px-5 py-2.5 text-sm font-medium text-white hover:bg-white/20"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back
+        </button>
+      </div>
+    );
+  }
+
+  const displayTitle = details?.title ?? (initialTitleParam || (dlId ? "Offline Video" : "Live Stream"));
+  const subLabel = isSeries
+    ? `Season ${effSeason} · Episode ${effEpisode}${currentEpObj?.title ? ` — ${currentEpObj.title}` : ""}`
+    : tvRelayKey
+      ? "Live Broadcast"
+      : undefined;
+
+  return (
+    <div className="relative">
+      {switchNotice && (
+        <div className="pointer-events-none fixed left-1/2 top-20 z-50 -translate-x-1/2 rounded-xl border border-amber-500/40 bg-black/85 px-4 py-2 text-xs font-medium text-amber-200 shadow-2xl backdrop-blur-md">
+          {switchNotice}
+        </div>
+      )}
+      <NetflixPlayer
+        title={displayTitle}
+        subtitleLabel={subLabel}
+        provider={provider}
+        subjectId={details?.id.value ?? (dlId ? `dl:${dlId}` : tvRelayKey ? "" : id)}
+        coverUrl={details?.poster_url ?? titleData?.poster_proxy_url}
+        isSeries={isSeries}
+        releaseYear={details?.year}
+        season={effSeason}
+        episode={effEpisode}
+        initialTimeSecs={
+          resumeOverrideSecs ??
+          ((session.resume_position_secs ?? session.start_offset_secs) || resumeAtParam)
+        }
+        session={session}
+        subtitles={subtitles}
+        streams={availableStreams}
+        activeReleaseKey={session.active_release_key ?? releaseKeyParam}
+        switchingStream={switchingStream}
+        onSelectStream={handleSelectStream}
+        dubOptions={details?.dubs ?? []}
+        activeDubSubjectId={id}
+        onSelectDubSubject={(newSubjectId, atSecs) => {
+          const qs = new URLSearchParams(searchParams);
+          qs.delete("release_key");
+          qs.delete("stream");
+          qs.set("t", String(Math.floor(atSecs)));
+          navigate(`/watch/${encodeURIComponent(provider)}/${encodeURIComponent(newSubjectId)}?${qs.toString()}`);
+        }}
+        prevEpisode={prevEpisode}
+        nextEpisode={nextEpisode}
+        onSwitchEpisode={(ep) => {
+          setSearchParams({ season: String(ep.season), episode: String(ep.number) });
+        }}
+        onBack={() => navigate(-1)}
+      />
+    </div>
+  );
+}

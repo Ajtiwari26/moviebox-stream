@@ -1,0 +1,35 @@
+[package]
+name = "moviebox-stream-server"
+version = "0.1.0"
+edition = "2024"
+description = "Local streaming API, CORS/range relay, FFmpeg HLS transmuxer, and sprite generator wrapping moviebox-tui"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+moviebox-tui = { path = "../vendor/MovieBox-Tui" }
+
+axum = { version = "0.8", features = ["macros"] }
+bytes = "1"
+clap = { version = "4.5", features = ["derive"] }
+env_logger = "0.11"
+futures = "0.3.34"
+http = "1.2"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+log = "0.4.33"
+md-5 = "0.11.0"
+open = "5.4.0"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.12.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "stream"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tokio = { version = "1.52.3", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+url = "2.5.8"
+uuid = { version = "1.16", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3.17.1"

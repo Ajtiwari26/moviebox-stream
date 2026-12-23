@@ -1,0 +1,17 @@
+# Build artifacts
+/target/
+**/target/
+/web/dist/
+/web/node_modules/
+/web/.vite/
+/web/tsconfig.tsbuildinfo
+
+# Local runtime state & secrets
+.env
+.env.*
+!.env.example
+/data/
+*.log
+*.part
+.DS_Store
+.vercel/

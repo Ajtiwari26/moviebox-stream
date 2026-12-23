@@ -1,0 +1,33 @@
+import { WebGLRendererBase } from './webgl-base.ts';
+import type { ASSImage } from '../util.ts';
+export declare class WebGL1Renderer extends WebGLRendererBase<WebGLRenderingContext> {
+    maxAtlasSize: number;
+    atlasPadding: number;
+    instancedArraysExt: ANGLE_instanced_arrays | null;
+    u_tex: WebGLUniformLocation | null;
+    u_atlasSize: WebGLUniformLocation | null;
+    a_quadPos: number;
+    a_destRect: number;
+    a_srcXY: number;
+    a_color: number;
+    quadPosBuffer: WebGLBuffer;
+    instanceBuffer: WebGLBuffer;
+    instanceData: Float32Array<ArrayBuffer>;
+    instanceCapacity: number;
+    instanceStride: number;
+    atlasPages: WebGLTexture[];
+    atlasFullAt: number;
+    atlasSize: number;
+    maxTextureSize: number;
+    uploadCache: Map<string, number>;
+    copyData: Uint8Array<ArrayBuffer>;
+    constructor(canvas: OffscreenCanvas);
+    _initGL(): void;
+    vertexAttrib(location: number, size: number, stride: number, offset: number, divisor?: number): void;
+    ensureInstanceCapacity(count: number, stride: number): void;
+    writeImage(offset: number, img: ASSImage, x: number, y: number): void;
+    createAtlasPage(size: number): WebGLTexture;
+    ensureAtlas(size: number, pages: number): void;
+    render(images: ASSImage[], heap: Uint8Array): void;
+    destroy(): void;
+}

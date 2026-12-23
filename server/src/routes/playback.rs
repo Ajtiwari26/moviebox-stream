@@ -1,0 +1,1191 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+
+use moviebox_tui::history::WatchHistoryItem;
+use moviebox_tui::providers::models::{ProviderKind, ResolutionIntent};
+
+use crate::ffmpeg::{
+    active_generation, active_hls_dir, create_or_restart_session, hls_gen_dir,
+    is_transcode_container, kill_session, master_url_for, needs_ffmpeg_hls, probe_media,
+    seek_session, session_generated_until_secs,
+};
+use crate::relay::{extract_host_authority, make_relay_key, to_relay_url};
+use crate::routes::catalog::{StreamOptionDto, SubtitleOptionDto, load_streams_cached, parse_provider};
+use crate::state::{ApiError, AppState, SubtitleEntry};
+use crate::thumbs::{ThumbJobSpec, register_thumb_source, start_progressive_thumb_job};
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/play/prepare", post(prepare_play))
+        .route("/api/player/{sid}/status", get(player_status))
+        .route("/api/player/{sid}/seek", post(seek_player))
+        .route("/api/player/{sid}", delete(stop_player))
+        .route("/api/player/{sid}/{gen_seg}/{file}", get(serve_hls_file_gen))
+        .route("/api/player/{sid}/{file}", get(serve_hls_file))
+}
+
+#[derive(Deserialize)]
+pub struct PreparePlayRequest {
+    pub release_key: Option<String>,
+    pub fallback_release_keys: Option<Vec<String>>,
+    pub tv_relay_key: Option<String>,
+    pub download_id: Option<String>,
+    pub provider: Option<String>,
+    pub subject_id: Option<String>,
+    pub title: Option<String>,
+    pub cover_url: Option<String>,
+    pub is_series: Option<bool>,
+    pub release_year: Option<String>,
+    pub season: Option<usize>,
+    pub episode: Option<usize>,
+    pub duration_hint_secs: Option<f64>,
+    #[serde(alias = "resume_seconds")]
+    pub start_secs: Option<f64>,
+    pub preferred_stream_filename: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AudioTrackDto {
+    pub index: usize,
+    pub language: String,
+    pub title: String,
+    pub codec: String,
+}
+
+#[derive(Serialize)]
+pub struct PreparePlayResponse {
+    pub session_id: String,
+    pub mode: &'static str,
+    pub play_url: String,
+    pub duration_secs: Option<f64>,
+    pub is_preview_sample: bool,
+    pub start_offset_secs: f64,
+    pub resume_position_secs: Option<f64>,
+    pub generation: Option<u64>,
+    pub processing_mode: Option<&'static str>,
+    pub audio_tracks: Vec<AudioTrackDto>,
+    pub embedded_subtitles: Vec<SubtitleOptionDto>,
+    pub thumb_job_id: Option<String>,
+    pub thumbnails_vtt_url: Option<String>,
+    pub source_label: String,
+    pub active_release_key: Option<String>,
+    pub fallback_notice: Option<String>,
+}
+
+struct ResolvedPlayTarget {
+    source_url: String,
+    headers: Vec<(String, String)>,
+    max_height: Option<u64>,
+    stream_filename: Option<String>,
+    seed_meta: Option<(String, String, String)>,
+    source_label: String,
+    active_release_key: Option<String>,
+    fallback_notice: Option<String>,
+    is_local_file: bool,
+}
+
+fn select_preferred_stream_index(
+    streams: &[StreamOptionDto],
+    preferred_filename: Option<&str>,
+) -> usize {
+    if let Some(pref) = preferred_filename
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(idx) = streams
+            .iter()
+            .position(|s| s.filename.eq_ignore_ascii_case(pref))
+        {
+            return idx;
+        }
+        let pref_lower = pref.to_ascii_lowercase();
+        if let Some(idx) = streams
+            .iter()
+            .position(|s| s.filename.to_ascii_lowercase().contains(&pref_lower))
+        {
+            return idx;
+        }
+    }
+    streams
+        .iter()
+        .position(|s| !s.is_preview_sample)
+        .unwrap_or(0)
+}
+
+async fn prepare_play(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PreparePlayRequest>,
+) -> Result<Json<PreparePlayResponse>, ApiError> {
+    if let Some(target) = resolve_direct_non_release_target(&state, &req).await? {
+        return prepare_from_target(&state, &req, target).await.map(Json);
+    }
+
+    let (primary_key, discovered_keys) = if let Some(key) = req
+        .release_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(reg) = state.release_registry.get(key).await {
+            let caller_sent_ep = req.season.is_some() || req.episode.is_some();
+            let req_season = req.season.unwrap_or(reg.season);
+            let req_ep = req.episode.unwrap_or(reg.episode);
+            let is_movie = reg.season == 0 && req_season == 0;
+            if caller_sent_ep && !is_movie && (reg.season != req_season || reg.episode != req_ep) {
+                return Err(ApiError::bad_request(format!(
+                    "Release key does not match requested S{req_season:02}E{req_ep:02}"
+                )));
+            }
+        }
+        (key.to_string(), Vec::new())
+    } else if let (Some(provider_str), Some(subject_id)) = (
+        req.provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        req.subject_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let provider = parse_provider(provider_str);
+        let season = req.season.unwrap_or(0);
+        let episode = req.episode.unwrap_or(0);
+        let is_series = req
+            .is_series
+            .or_else(|| (season > 0 || episode > 0).then_some(true));
+        let preferred_filename = req.preferred_stream_filename.clone().or_else(|| {
+            state.history.lock().ok().and_then(|h| {
+                h.get_item(
+                    provider.cache_key(),
+                    subject_id,
+                    season,
+                    episode,
+                    req.title.as_deref(),
+                )
+                .and_then(|item| item.stream_filename.clone())
+            })
+        });
+
+        let loaded = load_streams_cached(
+            &state,
+            provider,
+            subject_id,
+            season,
+            episode,
+            &[],
+            is_series,
+        )
+        .await?;
+        if loaded.streams.is_empty() {
+            return Err(ApiError::not_found(
+                "No playable streams found for requested title",
+            ));
+        }
+
+        let chosen_idx =
+            select_preferred_stream_index(&loaded.streams, preferred_filename.as_deref());
+        let primary = loaded.streams[chosen_idx].release_key.clone();
+        let extras = loaded
+            .streams
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != chosen_idx)
+            .map(|(_, s)| s.release_key.clone())
+            .collect();
+        (primary, extras)
+    } else {
+        return Err(ApiError::bad_request(
+            "Missing release_key, tv_relay_key, download_id, or provider/subject_id",
+        ));
+    };
+
+    let mut candidate_keys = vec![primary_key.clone()];
+    if let Some(extras) = &req.fallback_release_keys {
+        for k in extras {
+            if !candidate_keys.contains(k) {
+                candidate_keys.push(k.clone());
+            }
+        }
+    }
+    for k in discovered_keys {
+        if !candidate_keys.contains(&k) {
+            candidate_keys.push(k);
+        }
+    }
+
+    // Also include sibling registered releases for the same episode and provider.
+    if let Some(primary_entry) = state.release_registry.get(&primary_key).await {
+        for sib in state
+            .release_registry
+            .list_for_episode(
+                &primary_entry.subject_id,
+                primary_entry.season,
+                primary_entry.episode,
+                Some(primary_entry.release.provider),
+            )
+            .await
+        {
+            if !candidate_keys.contains(&sib.key) {
+                candidate_keys.push(sib.key);
+            }
+        }
+    }
+
+    let mut primary_found = false;
+    let mut last_err_msg = String::new();
+    let mut last_playback_init_err: Option<String> = None;
+    let mut timeout_fallback: Option<ResolvedPlayTarget> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(55);
+
+    'candidates: for (cand_idx, rel_key) in candidate_keys.iter().take(10).enumerate() {
+        if std::time::Instant::now() >= deadline {
+            last_err_msg = "Timed out trying playback mirrors (55s budget exceeded)".to_string();
+            break;
+        }
+        let Some(registered) = state.release_registry.get(rel_key).await else {
+            continue;
+        };
+        if cand_idx == 0 {
+            primary_found = true;
+        }
+        let rel = &registered.release;
+        let seed = (
+            req.provider
+                .clone()
+                .unwrap_or_else(|| rel.provider.cache_key().to_string()),
+            req.subject_id
+                .clone()
+                .unwrap_or_else(|| registered.subject_id.clone()),
+            req.title
+                .clone()
+                .unwrap_or_else(|| registered.title.clone()),
+        );
+
+        if rel.provider == ProviderKind::FourKHdHub {
+            let client = state
+                .service
+                .fourk_client
+                .as_ref()
+                .ok_or_else(|| ApiError::upstream("4KHDHub unavailable"))?;
+            match client.resolve_release(rel, ResolutionIntent::Playback).await {
+                Ok(resolved) => {
+                    let target = ResolvedPlayTarget {
+                        source_url: resolved.url,
+                        headers: resolved.headers,
+                        max_height: resolved.max_height,
+                        stream_filename: Some(rel.filename.clone()),
+                        seed_meta: Some(seed),
+                        source_label: resolved.source_label,
+                        active_release_key: Some(rel_key.clone()),
+                        fallback_notice: (cand_idx > 0).then(|| {
+                            format!(
+                                "Switched to playable {} mirror ({})",
+                                rel.quality.as_deref().unwrap_or("backup"),
+                                rel.source_label()
+                            )
+                        }),
+                        is_local_file: false,
+                    };
+                    match prepare_from_target(&state, &req, target).await {
+                        Ok(resp) => return Ok(Json(resp)),
+                        Err(e) => {
+                            log::warn!(
+                                "4KHDHub candidate {} failed playback init: {}",
+                                rel.filename,
+                                e.message
+                            );
+                            last_playback_init_err = Some(e.message.clone());
+                            last_err_msg = e.message;
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err_msg = e.user_message().to_string();
+                    continue;
+                }
+            }
+        }
+
+        let max_h = Some(rel.resolution_u64()).filter(|&h| h > 0);
+        for mirror in &rel.mirrors {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                last_err_msg = "Timed out trying playback mirrors (55s budget exceeded)".to_string();
+                break 'candidates;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let base_headers = crate::relay::normalize_stream_headers(
+                rel.provider == ProviderKind::MovieBox,
+                &mirror.resolver_url,
+                &mirror.headers,
+            );
+
+            if !mirror.resolver_url.starts_with("http://")
+                && !mirror.resolver_url.starts_with("https://")
+            {
+                let target = ResolvedPlayTarget {
+                    source_url: mirror.resolver_url.clone(),
+                    headers: base_headers,
+                    max_height: max_h,
+                    stream_filename: Some(rel.filename.clone()),
+                    seed_meta: Some(seed.clone()),
+                    source_label: mirror.label.clone(),
+                    active_release_key: Some(rel_key.clone()),
+                    fallback_notice: None,
+                    is_local_file: true,
+                };
+                match prepare_from_target(&state, &req, target).await {
+                    Ok(resp) => return Ok(Json(resp)),
+                    Err(e) => {
+                        last_err_msg = e.message;
+                        continue;
+                    }
+                }
+            }
+
+            match preflight_stream_mirror(
+                &state.http,
+                &mirror.resolver_url,
+                &base_headers,
+                remaining,
+            )
+            .await
+            {
+                PreflightOutcome::Healthy(winning_headers) => {
+                    let notice = if cand_idx > 0 {
+                        Some(format!(
+                            "Primary CDN returned error; switched to mirror {} ({})",
+                            mirror.label,
+                            rel.quality.as_deref().unwrap_or("stream")
+                        ))
+                    } else {
+                        None
+                    };
+                    let target = ResolvedPlayTarget {
+                        source_url: mirror.resolver_url.clone(),
+                        headers: winning_headers,
+                        max_height: max_h,
+                        stream_filename: Some(rel.filename.clone()),
+                        seed_meta: Some(seed.clone()),
+                        source_label: mirror.label.clone(),
+                        active_release_key: Some(rel_key.clone()),
+                        fallback_notice: notice,
+                        is_local_file: false,
+                    };
+                    match prepare_from_target(&state, &req, target).await {
+                        Ok(resp) => return Ok(Json(resp)),
+                        Err(e) => {
+                            last_playback_init_err = Some(e.message.clone());
+                            last_err_msg = e.message;
+                            continue;
+                        }
+                    }
+                }
+                PreflightOutcome::TimedOut => {
+                    last_err_msg = format!("Mirror {} timed out", mirror.label);
+                    if timeout_fallback.is_none() {
+                        timeout_fallback = Some(ResolvedPlayTarget {
+                            source_url: mirror.resolver_url.clone(),
+                            headers: base_headers,
+                            max_height: max_h,
+                            stream_filename: Some(rel.filename.clone()),
+                            seed_meta: Some(seed.clone()),
+                            source_label: mirror.label.clone(),
+                            active_release_key: Some(rel_key.clone()),
+                            fallback_notice: None,
+                            is_local_file: false,
+                        });
+                    }
+                }
+                PreflightOutcome::Rejected(code) => {
+                    log::warn!(
+                        "preflight rejected {} mirror {} with HTTP {code}",
+                        mirror.label,
+                        moviebox_tui::logging::sanitize_url(&mirror.resolver_url)
+                    );
+                    last_err_msg = format!("Upstream mirror {} returned HTTP {code}", mirror.label);
+                }
+            }
+        }
+    }
+
+    if let Some(tf) = timeout_fallback {
+        return prepare_from_target(&state, &req, tf).await.map(Json);
+    }
+
+    if !primary_found && candidate_keys.len() == 1 {
+        return Err(ApiError::not_found(
+            "Release expired or not found; reload streams",
+        ));
+    }
+
+    Err(ApiError::upstream(if let Some(init_err) = last_playback_init_err {
+        init_err
+    } else if last_err_msg.is_empty() {
+        "All mirrors failed upstream health check".to_string()
+    } else {
+        last_err_msg
+    }))
+}
+
+async fn resolve_direct_non_release_target(
+    state: &AppState,
+    req: &PreparePlayRequest,
+) -> Result<Option<ResolvedPlayTarget>, ApiError> {
+    if let Some(dl_id) = &req.download_id {
+        let jobs = state.downloads.jobs.read().await;
+        let handle = jobs
+            .get(dl_id)
+            .ok_or_else(|| ApiError::not_found("Download not found"))?;
+        let snap = handle
+            .snapshot
+            .lock()
+            .map_err(|_| ApiError::internal("Download state lock failed"))?
+            .clone();
+        let (hist_provider, hist_subject_id) = if snap.subject_id.trim().is_empty() {
+            ("offline".to_string(), format!("dl:{dl_id}"))
+        } else {
+            (snap.provider, snap.subject_id)
+        };
+        return Ok(Some(ResolvedPlayTarget {
+            source_url: snap.destination_path,
+            headers: Vec::new(),
+            max_height: None,
+            stream_filename: Some(snap.title.clone()),
+            seed_meta: Some((hist_provider, hist_subject_id, snap.title)),
+            source_label: "Offline File".to_string(),
+            active_release_key: None,
+            fallback_notice: None,
+            is_local_file: true,
+        }));
+    }
+
+    if let Some(tv_key) = &req.tv_relay_key {
+        if let Some(entry) = state.tv_channels.read().await.get(tv_key).cloned() {
+            return Ok(Some(ResolvedPlayTarget {
+                source_url: entry.url,
+                headers: entry.headers,
+                max_height: entry.max_height,
+                stream_filename: None,
+                seed_meta: None,
+                source_label: "Live TV".to_string(),
+                active_release_key: None,
+                fallback_notice: None,
+                is_local_file: false,
+            }));
+        }
+        let entry = state
+            .relay_registry
+            .get(tv_key)
+            .await
+            .ok_or_else(|| ApiError::not_found("Unknown Live TV channel key"))?;
+        return Ok(Some(ResolvedPlayTarget {
+            source_url: entry.initial_url.clone(),
+            headers: entry.headers.clone(),
+            max_height: entry.max_height,
+            stream_filename: None,
+            seed_meta: None,
+            source_label: "Live TV".to_string(),
+            active_release_key: None,
+            fallback_notice: None,
+            is_local_file: false,
+        }));
+    }
+
+    Ok(None)
+}
+
+async fn prepare_from_target(
+    state: &Arc<AppState>,
+    req: &PreparePlayRequest,
+    target: ResolvedPlayTarget,
+) -> Result<PreparePlayResponse, ApiError> {
+    let mut start_secs = req.start_secs.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+    if start_secs == 0.0
+        && let Some((ref provider, ref subject_id, ref title)) = target.seed_meta
+        && !subject_id.is_empty()
+        && let Ok(hist) = state.history.lock()
+        && let Some(prev) = hist.get_item(
+            provider,
+            subject_id,
+            req.season.unwrap_or(0),
+            req.episode.unwrap_or(0),
+            Some(title),
+        )
+        && !prev.completed
+        && (prev.is_in_progress() || prev.progress_seconds > 10)
+    {
+        start_secs = prev.progress_seconds as f64;
+    }
+    let source_url = target.source_url;
+    let headers = target.headers;
+    let max_height = target.max_height;
+    let stream_filename = target.stream_filename;
+    let seed_meta = target.seed_meta;
+    let is_local_file = target.is_local_file;
+
+    let is_preview_sample = source_url.contains("/preview/");
+    let lower = source_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&source_url)
+        .to_ascii_lowercase();
+    let is_manifest = lower.ends_with(".mpd") || lower.ends_with(".m3u8");
+    let is_live_tv = req.tv_relay_key.is_some();
+    let filename_lower = stream_filename
+        .as_deref()
+        .unwrap_or("");
+    let likely_container_needs_probe =
+        is_transcode_container(source_url.as_str()) || is_transcode_container(filename_lower);
+
+    // Probe local files or non-browser containers; skip extra CDN connections on direct remote MP4s
+    // so rate-limited CDNs (e.g. bcdn*) are not hit concurrently before playback begins.
+    let probe = if is_manifest || is_live_tv || (!is_local_file && !likely_container_needs_probe) {
+        None
+    } else {
+        let probe_key = format!("probe:{}", crate::cache::md5_hex(&source_url));
+        if let Some(cached_probe) = state
+            .cache
+            .get_json::<crate::ffmpeg::ProbeInfo>(&probe_key)
+            .await
+        {
+            Some(cached_probe)
+        } else {
+            let probed = probe_media(&source_url, &headers).await;
+            if let Some(ref info) = probed {
+                state.cache.set_json(&probe_key, info, 86_400).await;
+            }
+            probed
+        }
+    };
+
+    let duration_secs = probe
+        .as_ref()
+        .and_then(|p| p.duration_secs)
+        .or(req.duration_hint_secs);
+
+    let session_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+
+    if let Some((provider, subject_id, title)) = seed_meta
+        && !subject_id.is_empty()
+    {
+        let inferred_is_series = req.is_series.unwrap_or(false)
+            || req.season.unwrap_or(0) > 0
+            || req.episode.unwrap_or(0) > 0;
+        let mut item = WatchHistoryItem {
+            provider,
+            subject_id,
+            title,
+            cover_url: req.cover_url.clone(),
+            stype: if inferred_is_series { 2 } else { 1 },
+            release_year: req.release_year.clone().unwrap_or_default(),
+            season: req.season.unwrap_or(0),
+            episode: req.episode.unwrap_or(0),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            duration_seconds: duration_secs.map(|d| d.round() as u64),
+            progress_seconds: start_secs.round() as u64,
+            completed: false,
+            stream_filename: stream_filename.clone(),
+        };
+        if let Ok(mut hist) = state.history.lock() {
+            if item.duration_seconds.is_none()
+                && let Some(prev) = hist.get_item(
+                    &item.provider,
+                    &item.subject_id,
+                    item.season,
+                    item.episode,
+                    Some(&item.title),
+                )
+            {
+                item.duration_seconds = prev.duration_seconds;
+            }
+            hist.record_start(&item, start_secs.round() as u64);
+            state.save_history(&hist);
+        }
+    }
+
+    if needs_ffmpeg_hls(&source_url, stream_filename.as_deref(), probe.as_ref()) {
+        let sess = create_or_restart_session(
+            state,
+            session_id.clone(),
+            source_url.clone(),
+            headers.clone(),
+            probe.clone(),
+            start_secs,
+            is_live_tv,
+        )
+        .await?;
+        let generation = active_generation(&sess);
+
+        let audio_tracks = sess
+            .audio_tracks
+            .iter()
+            .map(|a| AudioTrackDto {
+                index: a.index,
+                language: a.language.clone(),
+                title: a.title.clone(),
+                codec: a.codec.clone(),
+            })
+            .collect();
+
+        let embedded_subtitles = register_embedded_subtitles(
+            state,
+            &sess.id,
+            generation,
+            &source_url,
+            &headers,
+            &sess.subtitle_tracks,
+            is_local_file,
+        )
+        .await;
+
+        let jid = make_relay_key(&format!("thumb::{source_url}"));
+        register_thumb_source(
+            state,
+            &jid,
+            source_url.clone(),
+            headers.clone(),
+            is_local_file,
+        )
+        .await;
+        let thumbnails_vtt_url = if !is_live_tv {
+            start_progressive_thumb_job(
+                Arc::clone(state),
+                ThumbJobSpec {
+                    job_id: jid.clone(),
+                    source_url: source_url.clone(),
+                    headers: headers.clone(),
+                    is_local_file,
+                    hls_dir: Some(active_hls_dir(&sess)),
+                    start_offset_secs: start_secs,
+                    duration_secs,
+                },
+            )
+        } else {
+            None
+        };
+        let thumb_job_id = (!is_live_tv).then_some(jid);
+
+        return Ok(PreparePlayResponse {
+            session_id: sess.id.clone(),
+            mode: "hls_transcode",
+            play_url: master_url_for(&sess.id, generation),
+            duration_secs,
+            is_preview_sample,
+            start_offset_secs: start_secs,
+            resume_position_secs: (start_secs > 0.0).then_some(start_secs),
+            generation: Some(generation),
+            processing_mode: Some(sess.processing_mode),
+            audio_tracks,
+            embedded_subtitles,
+            thumb_job_id,
+            thumbnails_vtt_url,
+            source_label: target.source_label,
+            active_release_key: target.active_release_key,
+            fallback_notice: target.fallback_notice,
+        });
+    }
+
+    // Native browser playback through CORS relay (or offline file endpoint).
+    let play_url = if let Some(dl_id) = &req.download_id {
+        format!("/api/downloads/{dl_id}/file")
+    } else if let Some(tv_key) = &req.tv_relay_key {
+        let target_host = extract_host_authority(&source_url);
+        let mut allowed_hosts = HashSet::new();
+        if let Some(h) = target_host.clone() {
+            allowed_hosts.insert(h);
+        }
+        state
+            .relay_registry
+            .register(crate::state::RelayEntry {
+                key: tv_key.clone(),
+                initial_url: source_url.clone(),
+                target_host,
+                headers: headers.clone(),
+                max_height,
+                allowed_hosts,
+            })
+            .await;
+        to_relay_url(tv_key, &source_url)
+            .ok_or_else(|| ApiError::bad_request("Invalid TV stream URL"))?
+    } else {
+        let target_host = extract_host_authority(&source_url);
+        let mut allowed_hosts = HashSet::new();
+        if let Some(h) = target_host.clone() {
+            allowed_hosts.insert(h);
+        }
+        let r_key = make_relay_key(&format!("play::{source_url}"));
+        state
+            .relay_registry
+            .register(crate::state::RelayEntry {
+                key: r_key.clone(),
+                initial_url: source_url.clone(),
+                target_host,
+                headers: headers.clone(),
+                max_height,
+                allowed_hosts,
+            })
+            .await;
+        to_relay_url(&r_key, &source_url)
+            .ok_or_else(|| ApiError::bad_request("Invalid upstream stream URL"))?
+    };
+
+    // Register on-demand seekbar preview source and start progressive thumbnails
+    // for all non-live, non-manifest streams.
+    let (thumb_job_id, thumbnails_vtt_url) = if !is_live_tv && !is_manifest {
+        let jid = make_relay_key(&format!("thumb::{source_url}"));
+        register_thumb_source(
+            state,
+            &jid,
+            source_url.clone(),
+            headers.clone(),
+            is_local_file,
+        )
+        .await;
+        let vtt = start_progressive_thumb_job(
+            Arc::clone(state),
+            ThumbJobSpec {
+                job_id: jid.clone(),
+                source_url,
+                headers,
+                is_local_file,
+                hls_dir: None,
+                start_offset_secs: 0.0,
+                duration_secs,
+            },
+        );
+        (Some(jid), vtt)
+    } else {
+        (None, None)
+    };
+
+    Ok(PreparePlayResponse {
+        session_id,
+        mode: "shaka",
+        play_url,
+        duration_secs,
+        is_preview_sample,
+        start_offset_secs: 0.0,
+        resume_position_secs: (start_secs > 0.0).then_some(start_secs),
+        generation: None,
+        processing_mode: Some("direct"),
+        audio_tracks: probe
+            .as_ref()
+            .map(|p| {
+                p.audio_tracks
+                    .iter()
+                    .map(|a| AudioTrackDto {
+                        index: a.audio_index,
+                        language: a.language.clone(),
+                        title: a.title.clone(),
+                        codec: a.codec.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        embedded_subtitles: Vec::new(),
+        thumb_job_id,
+        thumbnails_vtt_url,
+        source_label: target.source_label,
+        active_release_key: target.active_release_key,
+        fallback_notice: target.fallback_notice,
+    })
+}
+
+enum PreflightOutcome {
+    Healthy(Vec<(String, String)>),
+    Rejected(u16),
+    TimedOut,
+}
+
+struct HeaderAttempt {
+    headers: Vec<(String, String)>,
+    trigger_on: &'static [u16],
+}
+
+fn header_with_user_agent(headers: &[(String, String)], ua: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent"))
+        .cloned()
+        .collect();
+    out.push(("User-Agent".to_string(), ua.to_string()));
+    out
+}
+
+fn headers_without_referer(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("referer"))
+        .cloned()
+        .collect()
+}
+
+fn build_preflight_attempts(url: &str, base_headers: &[(String, String)]) -> Vec<HeaderAttempt> {
+    let mut attempts = vec![HeaderAttempt {
+        headers: base_headers.to_vec(),
+        trigger_on: &[],
+    }];
+    let current_ua = base_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let has_referer = base_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("referer"));
+
+    if has_referer {
+        let no_ref = headers_without_referer(base_headers);
+        attempts.push(HeaderAttempt {
+            headers: header_with_user_agent(&no_ref, crate::relay::MOBILE_APP_USER_AGENT),
+            trigger_on: &[403, 428, 429],
+        });
+        attempts.push(HeaderAttempt {
+            headers: no_ref,
+            trigger_on: &[403, 428, 429],
+        });
+    } else {
+        let alt_ua = if current_ua == crate::relay::MOBILE_APP_USER_AGENT {
+            crate::relay::PLAYER_USER_AGENT
+        } else {
+            crate::relay::MOBILE_APP_USER_AGENT
+        };
+        let is_browser_ua = current_ua.contains("Chrome/") || current_ua.starts_with("Mozilla/");
+        attempts.push(HeaderAttempt {
+            headers: header_with_user_agent(base_headers, alt_ua),
+            trigger_on: if is_browser_ua {
+                &[403, 428, 429]
+            } else {
+                &[403, 428]
+            },
+        });
+        if crate::relay::is_manifest_stream_url(url) || !crate::relay::is_hakunaymatata_host(url) {
+            let mut with_ref = base_headers.to_vec();
+            with_ref.push((
+                "Referer".to_string(),
+                moviebox_tui::providers::moviebox::STREAM_REFERER.to_string(),
+            ));
+            attempts.push(HeaderAttempt {
+                headers: with_ref,
+                trigger_on: &[403, 428],
+            });
+        }
+    }
+    attempts
+}
+
+async fn preflight_stream_mirror(
+    client: &reqwest::Client,
+    url: &str,
+    base_headers: &[(String, String)],
+    budget_remaining: std::time::Duration,
+) -> PreflightOutcome {
+    let attempts = build_preflight_attempts(url, base_headers);
+    let mut last_code: Option<u16> = None;
+    let attempt_deadline = std::time::Instant::now() + budget_remaining;
+
+    for idx in 0..attempts.len() {
+        let now = std::time::Instant::now();
+        if now >= attempt_deadline {
+            return PreflightOutcome::TimedOut;
+        }
+        let per_attempt = attempt_deadline
+            .saturating_duration_since(now)
+            .min(std::time::Duration::from_secs(4));
+        let hdrs = &attempts[idx].headers;
+        let next_triggers = attempts.get(idx + 1).map(|next| next.trigger_on);
+        let mut req = client.get(url).header("Range", "bytes=0-0");
+        let host = extract_host_authority(url);
+        let ref_host = hdrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .and_then(|(_, v)| extract_host_authority(v));
+        let same_host = host.is_some() && host == ref_host;
+        for (k, v) in hdrs {
+            if crate::relay::should_forward_header(true, k) || same_host {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        match tokio::time::timeout(per_attempt, req.send()).await {
+            Ok(Ok(resp)) => {
+                let code = resp.status().as_u16();
+                let is_html = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+                if resp.status().is_success() && !is_html {
+                    return PreflightOutcome::Healthy(hdrs.clone());
+                }
+                last_code = Some(code);
+                if next_triggers.is_none_or(|triggers| !triggers.contains(&code)) {
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(_) => {
+                if idx == 0 {
+                    continue;
+                }
+                return PreflightOutcome::TimedOut;
+            }
+        }
+    }
+
+    match last_code {
+        Some(c) => PreflightOutcome::Rejected(c),
+        None => PreflightOutcome::TimedOut,
+    }
+}
+
+async fn register_embedded_subtitles(
+    state: &AppState,
+    sid: &str,
+    generation: u64,
+    source_url: &str,
+    headers: &[(String, String)],
+    tracks: &[crate::state::TranscodeSubtitleTrack],
+    is_local_file: bool,
+) -> Vec<SubtitleOptionDto> {
+    let mut out = Vec::new();
+    for t in tracks.iter().take(12) {
+        let sub_id = make_relay_key(&format!("emb::{sid}::{}", t.index));
+        if !is_local_file {
+            // Remote MKVs stream WebVTT live from the active HLS FFmpeg pass (zero extra CDN reads).
+            out.push(SubtitleOptionDto {
+                id: sub_id,
+                name: format!("{} (Embedded)", t.title),
+                format: "vtt".to_string(),
+                vtt_url: format!("/api/player/{sid}/g{generation}/sub_{}.vtt", t.index),
+                ass_url: None,
+            });
+            continue;
+        }
+        let is_ass = matches!(t.codec.as_str(), "ass" | "ssa");
+        let fmt = if is_ass { t.codec.clone() } else { "vtt".to_string() };
+        state
+            .subtitle_registry
+            .register(SubtitleEntry {
+                id: sub_id.clone(),
+                name: format!("{} ({})", t.title, t.language),
+                url: source_url.to_string(),
+                format: fmt.clone(),
+                headers: headers.to_vec(),
+                embedded_sub_index: Some(t.index),
+                raw_content: None,
+                vtt_content: None,
+            })
+            .await;
+        let ass_url = is_ass.then(|| format!("/api/subtitles/{sub_id}.{fmt}"));
+        out.push(SubtitleOptionDto {
+            id: sub_id.clone(),
+            name: format!("{} (Embedded)", t.title),
+            format: fmt,
+            vtt_url: format!("/api/subtitles/{sub_id}.vtt"),
+            ass_url,
+        });
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct SeekRequest {
+    seconds: f64,
+    #[serde(default)]
+    seek_epoch: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SeekResponse {
+    session_id: String,
+    generation: u64,
+    master_url: String,
+    start_offset_secs: f64,
+    generated_until_secs: f64,
+    target_relative_secs: f64,
+    action: &'static str,
+}
+
+#[derive(Serialize)]
+struct PlayerStatusResponse {
+    session_id: String,
+    generation: u64,
+    start_offset_secs: f64,
+    generated_until_secs: f64,
+    finished: bool,
+    child_exited: bool,
+}
+
+async fn player_status(
+    State(state): State<Arc<AppState>>,
+    Path(sid): Path<String>,
+) -> Result<Json<PlayerStatusResponse>, ApiError> {
+    if !crate::security::is_safe_filename(&sid) {
+        return Err(ApiError::bad_request("Invalid HLS session ID"));
+    }
+    let sess = state
+        .transcodes
+        .read()
+        .await
+        .get(&sid)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("HLS session not found"))?;
+    sess.touch();
+    let (generation, start_offset_secs, generated_until_secs, finished, child_exited) =
+        session_generated_until_secs(&sess).await;
+    Ok(Json(PlayerStatusResponse {
+        session_id: sid,
+        generation,
+        start_offset_secs,
+        generated_until_secs,
+        finished,
+        child_exited,
+    }))
+}
+
+async fn seek_player(
+    State(state): State<Arc<AppState>>,
+    Path(sid): Path<String>,
+    Json(req): Json<SeekRequest>,
+) -> Result<Json<SeekResponse>, ApiError> {
+    if !crate::security::is_safe_filename(&sid) {
+        return Err(ApiError::bad_request("Invalid HLS session ID"));
+    }
+    let outcome = seek_session(&state, &sid, req.seconds, req.seek_epoch).await?;
+    Ok(Json(SeekResponse {
+        session_id: sid.clone(),
+        generation: outcome.generation,
+        master_url: format!(
+            "{}?t={}",
+            master_url_for(&sid, outcome.generation),
+            outcome.effective_start_secs.round() as u64
+        ),
+        start_offset_secs: outcome.effective_start_secs,
+        generated_until_secs: outcome.generated_until_secs,
+        target_relative_secs: outcome.target_relative_secs,
+        action: outcome.action,
+    }))
+}
+
+async fn stop_player(
+    State(state): State<Arc<AppState>>,
+    Path(sid): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !crate::security::is_safe_filename(&sid) {
+        return Err(ApiError::bad_request("Invalid HLS session ID"));
+    }
+    let removed = state.transcodes.write().await.remove(&sid);
+    if let Some(sess) = removed {
+        kill_session(&sess);
+        let dir = sess.work_dir.clone();
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        });
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn serve_hls_file_gen(
+    State(state): State<Arc<AppState>>,
+    Path((sid, gen_seg, file)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    if !crate::security::is_safe_filename(&sid) || !crate::security::is_safe_filename(&file) {
+        return Err(ApiError::bad_request("Invalid HLS file path"));
+    }
+    let gen_num: u64 = gen_seg
+        .strip_prefix('g')
+        .and_then(|s| (!s.is_empty()).then(|| s.parse::<u64>().ok()).flatten())
+        .ok_or_else(|| ApiError::bad_request("Invalid HLS generation"))?;
+
+    let sess = state
+        .transcodes
+        .read()
+        .await
+        .get(&sid)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("HLS session not found"))?;
+    sess.touch();
+
+    let file_path = hls_gen_dir(&sess.work_dir, gen_num).join(&file);
+    let data = match tokio::fs::read(&file_path).await {
+        Ok(bytes) => bytes,
+        Err(_) if file.ends_with(".vtt") && gen_num == active_generation(&sess) => {
+            b"WEBVTT\n\n".to_vec()
+        }
+        Err(_) => return Err(ApiError::not_found("Segment not ready yet")),
+    };
+
+    Ok(build_hls_response(&file, data))
+}
+
+async fn serve_hls_file(
+    State(state): State<Arc<AppState>>,
+    Path((sid, file)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    if !crate::security::is_safe_filename(&sid) || !crate::security::is_safe_filename(&file) {
+        return Err(ApiError::bad_request("Invalid HLS file path"));
+    }
+
+    let sess = state
+        .transcodes
+        .read()
+        .await
+        .get(&sid)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("HLS session not found"))?;
+    sess.touch();
+
+    let file_path = active_hls_dir(&sess).join(&file);
+    let data = match tokio::fs::read(&file_path).await {
+        Ok(bytes) => bytes,
+        Err(_) if file.ends_with(".vtt") => b"WEBVTT\n\n".to_vec(),
+        Err(_) => return Err(ApiError::not_found("Segment not ready yet")),
+    };
+
+    Ok(build_hls_response(&file, data))
+}
+
+fn build_hls_response(file: &str, data: Vec<u8>) -> Response {
+    let ct = if file.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if file.ends_with(".mp4") {
+        "video/mp4"
+    } else if file.ends_with(".m4s") {
+        "video/iso.segment"
+    } else if file.ends_with(".vtt") {
+        "text/vtt; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+
+    let cache_ctrl = if file.ends_with(".m3u8") || file.ends_with(".vtt") {
+        "no-store"
+    } else {
+        "public, max-age=3600, immutable"
+    };
+    let mut resp = Response::new(Body::from(data));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(ct),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_ctrl),
+    );
+    resp
+}
