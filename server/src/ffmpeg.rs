@@ -1266,7 +1266,21 @@ async fn spawn_hls_ffmpeg(
     apply_streaming_resilience(&mut cmd, source_url, use_max_retries);
     cmd.arg("-i").arg(source_url);
 
-    cmd.args(["-map", "0:v:0"]);
+    let low_latency_transcode = !can_copy_video && !is_live_tv;
+    if low_latency_transcode {
+        // Dual-rendition ABR ladder (360p fast-start/seek + 720p HD) from one HTTP input:
+        // uses ~7x fewer pixels than encoding 4K and lets Shaka start on 360p and ramp to 720p.
+        cmd.args([
+            "-filter_complex",
+            "[0:v:0]split=2[v0][v1];[v0]scale=-2:'min(360,ih)'[v0o];[v1]scale=-2:'min(720,ih)'[v1o]",
+            "-map",
+            "[v0o]",
+            "-map",
+            "[v1o]",
+        ]);
+    } else {
+        cmd.args(["-map", "0:v:0"]);
+    }
     if !audio_tracks.is_empty() {
         for track in audio_tracks {
             cmd.arg("-map").arg(format!("0:a:{}", track.index));
@@ -1275,9 +1289,72 @@ async fn spawn_hls_ffmpeg(
         cmd.args(["-map", "0:a:0?"]);
     }
 
-    let low_latency_transcode = !can_copy_video && !is_live_tv;
     if can_copy_video {
         cmd.args(["-c:v", "copy"]);
+    } else if low_latency_transcode {
+        if cfg!(target_os = "macos") {
+            cmd.args([
+                "-c:v",
+                "h264_videotoolbox",
+                "-pix_fmt",
+                "yuv420p",
+                "-realtime",
+                "1",
+                "-bf",
+                "0",
+                "-allow_sw",
+                "0",
+                "-g",
+                "60",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*1)",
+                "-b:v:0",
+                "600k",
+                "-maxrate:v:0",
+                "800k",
+                "-bufsize:v:0",
+                "1200k",
+                "-b:v:1",
+                "2200k",
+                "-maxrate:v:1",
+                "2800k",
+                "-bufsize:v:1",
+                "4400k",
+            ]);
+        } else {
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-pix_fmt",
+                "yuv420p",
+                "-bf",
+                "0",
+                "-g",
+                "60",
+                "-sc_threshold",
+                "0",
+                "-forced-idr",
+                "1",
+                "-force_key_frames",
+                "expr:gte(t,n_forced*1)",
+                "-b:v:0",
+                "600k",
+                "-maxrate:v:0",
+                "800k",
+                "-bufsize:v:0",
+                "1200k",
+                "-b:v:1",
+                "2200k",
+                "-maxrate:v:1",
+                "2800k",
+                "-bufsize:v:1",
+                "4400k",
+            ]);
+        }
     } else if cfg!(target_os = "macos") {
         cmd.args([
             "-c:v",
@@ -1348,10 +1425,22 @@ async fn spawn_hls_ffmpeg(
                 format!("a:{i},agroup:aud,language:{},name:audio_{i}{def}", t.language)
             })
             .collect();
-        parts.push("v:0,agroup:aud".to_string());
+        if low_latency_transcode {
+            parts.push("v:0,agroup:aud,name:v360".to_string());
+            parts.push("v:1,agroup:aud,name:v720".to_string());
+        } else {
+            parts.push("v:0,agroup:aud".to_string());
+        }
         parts.join(" ")
     } else if fallback_audio {
-        "a:0,agroup:aud,language:und,name:audio_0,default:yes v:0,agroup:aud".to_string()
+        if low_latency_transcode {
+            "a:0,agroup:aud,language:und,name:audio_0,default:yes v:0,agroup:aud,name:v360 v:1,agroup:aud,name:v720"
+                .to_string()
+        } else {
+            "a:0,agroup:aud,language:und,name:audio_0,default:yes v:0,agroup:aud".to_string()
+        }
+    } else if low_latency_transcode {
+        "v:0,name:v360 v:1,name:v720".to_string()
     } else {
         "v:0".to_string()
     };

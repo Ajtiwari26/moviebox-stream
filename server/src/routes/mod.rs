@@ -77,11 +77,8 @@ async fn serve_static_or_spa(
             )
         });
     let candidate = dist_dir.join(rel);
-    if !rel.is_empty()
-        && !has_traversal
-        && candidate.is_file()
-        && let Ok(res) = ServeDir::new(&dist_dir).oneshot(req).await
-    {
+    if !rel.is_empty() && !has_traversal && candidate.is_file() {
+        let Ok(res) = ServeDir::new(&dist_dir).oneshot(req).await;
         return res.into_response();
     }
 

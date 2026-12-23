@@ -561,7 +561,13 @@ export function NetflixPlayer({
               segmentPrefetchLimit: 3,
               retryParameters: { maxAttempts: 4, baseDelay: 500, backoffFactor: 1.8 },
             },
-        abr: { enabled: true },
+        abr: {
+          enabled: true,
+          defaultBandwidthEstimate: 450_000,
+          switchInterval: 2,
+          bandwidthUpgradeTarget: 0.8,
+          bandwidthDowngradeTarget: 0.9,
+        },
       });
 
       // Mark segments served from the Service Worker cache so ABR bandwidth estimates stay accurate.

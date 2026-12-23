@@ -223,9 +223,14 @@ async fn prepare_play(
         }
     }
 
-    // Also include sibling registered releases for the same episode and provider.
+    // Also include sibling registered releases for the same episode and provider,
+    // ordered by closest resolution <= primary (preferring H.264 copy mode over 4K transcode).
     if let Some(primary_entry) = state.release_registry.get(&primary_key).await {
-        for sib in state
+        let target_h = {
+            let h = primary_entry.release.resolution_u64();
+            if h > 0 { h } else { 1080 }
+        };
+        let mut siblings = state
             .release_registry
             .list_for_episode(
                 &primary_entry.subject_id,
@@ -233,8 +238,29 @@ async fn prepare_play(
                 primary_entry.episode,
                 Some(primary_entry.release.provider),
             )
-            .await
-        {
+            .await;
+        siblings.sort_by_key(|sib| {
+            let h = {
+                let rh = sib.release.resolution_u64();
+                if rh > 0 { rh } else { 1080 }
+            };
+            let above = u8::from(h > target_h);
+            let dist = h.abs_diff(target_h);
+            let codec_lower = format!(
+                "{} {}",
+                sib.release.codec.as_deref().unwrap_or(""),
+                sib.release.filename
+            )
+            .to_ascii_lowercase();
+            let not_h264 = u8::from(
+                !(codec_lower.contains("h.264")
+                    || codec_lower.contains("h264")
+                    || codec_lower.contains("x264")
+                    || codec_lower.contains("avc")),
+            );
+            (above, dist, not_h264, sib.release.size_bytes.unwrap_or(u64::MAX))
+        });
+        for sib in siblings {
             if !candidate_keys.contains(&sib.key) {
                 candidate_keys.push(sib.key);
             }

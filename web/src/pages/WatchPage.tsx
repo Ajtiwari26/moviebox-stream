@@ -11,6 +11,59 @@ import type {
 } from "../types/api";
 import { NetflixPlayer } from "../components/player/NetflixPlayer";
 
+function parseQualityHeight(quality: string): number {
+  const q = quality.toLowerCase();
+  if (q.includes("2160") || q.includes("4k") || q.includes("uhd")) return 2160;
+  const m = q.match(/(\d{3,4})p?/);
+  return m ? Number(m[1]) : 0;
+}
+
+function isH264Stream(s: StreamOption): boolean {
+  const c = `${s.codec ?? ""} ${s.filename}`.toLowerCase();
+  return c.includes("h.264") || c.includes("h264") || c.includes("x264") || c.includes("avc");
+}
+
+function pickDefaultStream(streams: StreamOption[]): StreamOption | undefined {
+  if (streams.length === 0) return undefined;
+  return [...streams].sort((a, b) => {
+    const sampleDiff = Number(a.is_preview_sample) - Number(b.is_preview_sample);
+    if (sampleDiff !== 0) return sampleDiff;
+    const ha = parseQualityHeight(a.quality);
+    const hb = parseQualityHeight(b.quality);
+    // Prefer <= 1080p over heavy 4K remuxes by default for fast startup & smooth seeking.
+    const aCap = ha > 0 && ha <= 1080 ? 0 : ha > 1080 ? 1 : 2;
+    const bCap = hb > 0 && hb <= 1080 ? 0 : hb > 1080 ? 1 : 2;
+    if (aCap !== bCap) return aCap - bCap;
+    // Prefer H.264 (direct/copy mode, minimal CPU) at the same resolution tier.
+    const h264Diff = Number(!isH264Stream(a)) - Number(!isH264Stream(b));
+    if (h264Diff !== 0) return h264Diff;
+    if (ha !== hb) return hb - ha;
+    return (a.size_bytes ?? Number.MAX_SAFE_INTEGER) - (b.size_bytes ?? Number.MAX_SAFE_INTEGER);
+  })[0];
+}
+
+function sortFallbackKeys(streams: StreamOption[], target: StreamOption): string[] {
+  const targetH = parseQualityHeight(target.quality) || 1080;
+  return streams
+    .filter((s) => s.release_key !== target.release_key)
+    .sort((a, b) => {
+      const sampleDiff = Number(a.is_preview_sample) - Number(b.is_preview_sample);
+      if (sampleDiff !== 0) return sampleDiff;
+      const ha = parseQualityHeight(a.quality) || 1080;
+      const hb = parseQualityHeight(b.quality) || 1080;
+      // Never jump UP to a higher resolution (e.g. 2160p) before trying <= targetHeight releases.
+      const aAbove = ha > targetH ? 1 : 0;
+      const bAbove = hb > targetH ? 1 : 0;
+      if (aAbove !== bAbove) return aAbove - bAbove;
+      const distDiff = Math.abs(ha - targetH) - Math.abs(hb - targetH);
+      if (distDiff !== 0) return distDiff;
+      const h264Diff = Number(!isH264Stream(a)) - Number(!isH264Stream(b));
+      if (h264Diff !== 0) return h264Diff;
+      return (a.size_bytes ?? Number.MAX_SAFE_INTEGER) - (b.size_bytes ?? Number.MAX_SAFE_INTEGER);
+    })
+    .map((s) => s.release_key);
+}
+
 export function WatchPage() {
   const { provider = "moviebox", id = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -209,17 +262,13 @@ export function WatchPage() {
       const targetStream =
         (initReleaseKey && streamRes.streams.find((s) => s.release_key === initReleaseKey)) ??
         (initStreamFilename && streamRes.streams.find((s) => s.filename === initStreamFilename)) ??
-        streamRes.streams.find((s) => !s.is_preview_sample) ??
-        streamRes.streams[0];
+        pickDefaultStream(streamRes.streams);
 
       if (!targetStream) {
         throw new Error(streamRes.warning ?? "No playable streams found for this episode");
       }
 
-      const fallbackKeys = streamRes.streams
-        .filter((s) => s.release_key !== targetStream.release_key)
-        .sort((a, b) => Number(a.is_preview_sample) - Number(b.is_preview_sample))
-        .map((s) => s.release_key);
+      const fallbackKeys = sortFallbackKeys(streamRes.streams, targetStream);
 
       const resumeSecs =
         initResumeAt > 0
@@ -291,10 +340,7 @@ export function WatchPage() {
       );
       const effSeasonNow = isSeriesNow ? (seasonParam || td.details.seasons[0]?.number || 1) : 0;
       const effEpisodeNow = isSeriesNow ? (episodeParam || 1) : 0;
-      const fallbackKeys = availableStreams
-        .filter((s) => s.release_key !== nextStream.release_key)
-        .sort((a, b) => Number(a.is_preview_sample) - Number(b.is_preview_sample))
-        .map((s) => s.release_key);
+      const fallbackKeys = sortFallbackKeys(availableStreams, nextStream);
       const targetSecs = atSecs > 1 ? Math.floor(atSecs) : 0;
 
       setSwitchingStream(true);
