@@ -2298,7 +2298,7 @@ export function NetflixPlayer({
           showControls ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
-        <div className="flex min-w-0 items-center">
+        <div className="flex min-w-0 flex-1 items-center gap-2 pr-3">
           <button
             type="button"
             aria-label="Back"
@@ -2310,18 +2310,17 @@ export function NetflixPlayer({
           >
             <ArrowLeft className="h-6 w-6 stroke-[1.8]" />
           </button>
-        </div>
-
-        {isCompact && (
-          <div className="mx-3 min-w-0 flex-1 text-center">
-            <h1 className="truncate font-display text-sm font-semibold text-white drop-shadow">
-              {subtitleLabel || title}
+          <div className="min-w-0 flex-1 text-left">
+            <h1 className="truncate font-display text-sm font-semibold leading-tight text-white drop-shadow md:text-base">
+              {title}
             </h1>
             {subtitleLabel && (
-              <p className="truncate text-[11px] text-white/65">{title}</p>
+              <p className="truncate text-[11px] leading-tight text-white/70 md:text-xs">
+                {subtitleLabel}
+              </p>
             )}
           </div>
-        )}
+        </div>
 
         <div className="flex shrink-0 items-center gap-1">
           {session.is_preview_sample && (
@@ -2704,12 +2703,7 @@ export function NetflixPlayer({
               </div>
             </div>
 
-            <div className="min-w-0 flex-1 truncate text-center">
-              <span className="font-display text-sm font-semibold text-white">{title}</span>
-              {subtitleLabel && (
-                <span className="ml-2 text-xs text-white/60">{subtitleLabel}</span>
-              )}
-            </div>
+
 
             <div className="flex items-center gap-2">
               {isSeries && nextEpisode && onSwitchEpisode && (
