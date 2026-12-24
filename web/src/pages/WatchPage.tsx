@@ -5,6 +5,7 @@ import { api } from "../api/client";
 import type {
   Episode,
   PreparePlayResponse,
+  SkipSegment,
   StreamOption,
   SubtitleOption,
   TitleDetailsResponse,
@@ -62,7 +63,7 @@ function sortFallbackKeys(streams: StreamOption[], target: StreamOption): string
     .map((s) => s.release_key);
 }
 
-export function WatchPage() {
+export function WatchPage({ viewer = false }: { viewer?: boolean }) {
   const { provider = "moviebox", id = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -84,7 +85,9 @@ export function WatchPage() {
     [externalSubtitles, embeddedSubtitles],
   );
   const [availableStreams, setAvailableStreams] = useState<StreamOption[]>([]);
+  const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
   const [selectedHeight, setSelectedHeight] = useState<number | null>(null);
+  const [qualityLocked, setQualityLocked] = useState(false);
   const [loading, setLoading] = useState(true);
   const [switchingStream, setSwitchingStream] = useState(false);
   const [switchNotice, setSwitchNotice] = useState<string | null>(null);
@@ -127,6 +130,8 @@ export function WatchPage() {
     setResumeOverrideSecs(null);
     setSession(null);
     setAvailableStreams([]);
+    setSkipSegments([]);
+    setQualityLocked(false);
     setExternalSubtitles([]);
     setEmbeddedSubtitles([]);
     setTitleData((prev) =>
@@ -383,6 +388,7 @@ export function WatchPage() {
             ? null
             : prev,
         );
+        setQualityLocked(false);
         setEmbeddedSubtitles(prep.embedded_subtitles);
         setResumeOverrideSecs((prep.resume_position_secs ?? prep.start_offset_secs) || targetSecs);
         setSession(prep);
@@ -415,6 +421,7 @@ export function WatchPage() {
       const activeKey = session?.active_release_key ?? releaseKeyParam;
       if (!activeKey) {
         setSelectedHeight(ceilingHeight);
+        setQualityLocked(ceilingHeight !== null);
         return;
       }
       const myGen = routeGenRef.current;
@@ -453,6 +460,7 @@ export function WatchPage() {
         }
         activeSessionIdRef.current = prep.session_id;
         setSelectedHeight(ceilingHeight);
+        setQualityLocked(ceilingHeight !== null);
         setEmbeddedSubtitles(prep.embedded_subtitles);
         setResumeOverrideSecs((prep.resume_position_secs ?? prep.start_offset_secs) || targetSecs);
         setSession(prep);
@@ -486,6 +494,51 @@ export function WatchPage() {
     : !tvRelayKey && !dlId && (seasonParam > 0 || episodeParam > 0);
   const effSeason = isSeries ? (seasonParam || details?.seasons[0]?.number || 1) : 0;
   const effEpisode = isSeries ? (episodeParam || 1) : 0;
+
+  // Non-blocking Knot Stage 1 skip-segments fetch (IntroDB / Cinemeta).
+  useEffect(() => {
+    if (tvRelayKey || dlId) return;
+    const lookupTitle = details?.title ?? initialTitleParam;
+    if (!lookupTitle && !id) return;
+    let cancelled = false;
+    api
+      .getSkipSegments({
+        title: lookupTitle || undefined,
+        subject_id: id || undefined,
+        season: isSeries ? effSeason : 0,
+        episode: isSeries ? effEpisode : 0,
+        is_movie: !isSeries,
+      })
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.segments)) {
+          setSkipSegments(res.segments);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [details?.title, dlId, effEpisode, effSeason, id, initialTitleParam, isSeries, tvRelayKey]);
+
+  const handleQueueDownload = useCallback(
+    async (stream: StreamOption) => {
+      if (viewer) return;
+      const dlTitle = details?.title ?? (initialTitleParam || "Video");
+      try {
+        await api.startDownload({
+          release_key: stream.release_key,
+          title: dlTitle,
+          is_series: isSeries,
+          season: isSeries ? effSeason : 0,
+          episode: isSeries ? effEpisode : 0,
+        });
+        showSwitchNotice(`Download started: ${stream.quality} ${dlTitle}`);
+      } catch (err) {
+        showSwitchNotice(err instanceof Error ? err.message : "Download failed");
+      }
+    },
+    [details?.title, effEpisode, effSeason, initialTitleParam, isSeries, showSwitchNotice, viewer],
+  );
 
   const flatEpisodes: Episode[] = useMemo(() => {
     if (!details) return [];
@@ -547,6 +600,12 @@ export function WatchPage() {
       <NetflixPlayer
         selectedHeight={selectedHeight}
         setSelectedHeight={setSelectedHeight}
+        qualityLocked={qualityLocked}
+        setQualityLocked={setQualityLocked}
+        seasons={details?.seasons ?? []}
+        skipSegments={skipSegments}
+        viewer={viewer}
+        onQueueDownload={viewer ? undefined : handleQueueDownload}
         title={displayTitle}
         subtitleLabel={subLabel}
         provider={provider}

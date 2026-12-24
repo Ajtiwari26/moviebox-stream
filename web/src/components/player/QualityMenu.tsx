@@ -1,7 +1,8 @@
-import { Check, Film, Loader2 } from "lucide-react";
+import { Check, Download, Loader2 } from "lucide-react";
 import type shaka from "shaka-player";
 import type { StreamOption } from "../../types/api";
 import { formatBytes } from "../../utils/format";
+import type { VideoFitMode } from "./videoFit";
 
 interface QualitySelectorListProps {
   streams?: StreamOption[];
@@ -11,14 +12,21 @@ interface QualitySelectorListProps {
   uniqueHeights: number[];
   variantTracks?: shaka.extern.Track[];
   selectedHeight: number | null;
+  qualityLocked?: boolean;
   activeAbrHeight: number | null;
   nativeHeight: number | null;
+  nativeSize?: { w: number; h: number };
   sessionSourceHeight?: number | null;
   sessionQualityMode?: string | null;
   isHlsTranscode?: boolean;
   onSelectAutoAbr: () => void;
   onSelectAbrHeight: (height: number) => void;
   onSelectQualityMode?: (mode: "adaptive" | "original", ceilingHeight: number | null) => void;
+  videoFitMode?: VideoFitMode;
+  onSetVideoFitMode?: (mode: VideoFitMode) => void;
+  viewer?: boolean;
+  onQueueDownload?: (stream: StreamOption) => void;
+  downloadQueuedKey?: string | null;
 }
 
 export function getDisplayTierHeight(height: number, tracks: shaka.extern.Track[] = []): number {
@@ -49,7 +57,7 @@ function formatStreamDetails(s: StreamOption): string {
   const qualityNorm = s.quality.trim().toLowerCase();
   const codecNorm = (s.codec ?? "").trim().toLowerCase();
   const srcNorm = s.source_label.trim().toLowerCase();
-  const redundantQualityCodec =
+  const redundant =
     srcNorm === qualityNorm ||
     srcNorm === `${qualityNorm} ${codecNorm}`.trim() ||
     srcNorm === `${qualityNorm} · ${codecNorm}`.trim();
@@ -58,10 +66,16 @@ function formatStreamDetails(s: StreamOption): string {
   if (s.codec) parts.push(s.codec);
   const bytesLabel = formatBytes(s.size_bytes);
   if (bytesLabel) parts.push(bytesLabel);
-  if (s.source_label && !redundantQualityCodec) parts.push(s.source_label);
-  if (s.is_preview_sample) parts.push("15m Sample");
+  if (s.source_label && !redundant) parts.push(s.source_label);
+  if (s.is_preview_sample) parts.push("Sample");
   return parts.join(" · ");
 }
+
+const FIT_OPTIONS: { value: VideoFitMode; label: string }[] = [
+  { value: "auto", label: "Smart" },
+  { value: "fill", label: "Fill" },
+  { value: "fit", label: "Fit" },
+];
 
 export function QualitySelectorList({
   streams = [],
@@ -71,14 +85,21 @@ export function QualitySelectorList({
   uniqueHeights,
   variantTracks = [],
   selectedHeight,
+  qualityLocked = false,
   activeAbrHeight,
   nativeHeight,
+  nativeSize,
   sessionSourceHeight,
   sessionQualityMode,
   isHlsTranscode = false,
   onSelectAutoAbr,
   onSelectAbrHeight,
   onSelectQualityMode,
+  videoFitMode = "auto",
+  onSetVideoFitMode,
+  viewer = false,
+  onQueueDownload,
+  downloadQueuedKey = null,
 }: QualitySelectorListProps) {
   const playingRaw = nativeHeight ?? activeAbrHeight;
   const playingTier = playingRaw ? getDisplayTierHeight(playingRaw, variantTracks) : null;
@@ -96,19 +117,32 @@ export function QualitySelectorList({
     (sessionSourceHeight ?? 0) >= 720 &&
     uniqueHeights.length <= 1;
   const canSwitchToAdaptive = isOriginalHlsLocked;
+  const autoSelected = !isOriginalHlsLocked && (!qualityLocked || selectedHeight === null);
+  const downloadableStreams = streams.filter((s) => !s.is_preview_sample);
+  const dimsLabel =
+    nativeSize && nativeSize.w > 0 && nativeSize.h > 0
+      ? `${nativeSize.w}×${nativeSize.h}`
+      : playingTier
+        ? formatTierLabel(playingTier)
+        : null;
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3 text-white">
       <div>
-        <h2 className="mb-2 px-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-          Video quality
-        </h2>
+        <div className="mb-1.5 flex items-baseline justify-between px-2">
+          <h2 className="text-[11px] font-semibold uppercase tracking-wider text-white/50">
+            Quality
+          </h2>
+          {dimsLabel && (
+            <span className="font-mono-tech text-[10px] text-white/45">{dimsLabel}</span>
+          )}
+        </div>
         {uniqueHeights.length > 1 || canSwitchTo4kOriginal || canSwitchToAdaptive ? (
           <div className="space-y-0.5">
             <button
               type="button"
               disabled={switchingStream}
-              aria-pressed={!isOriginalHlsLocked && selectedHeight === null}
+              aria-pressed={autoSelected}
               onClick={() => {
                 if (canSwitchToAdaptive && onSelectQualityMode) {
                   onSelectQualityMode("adaptive", null);
@@ -116,12 +150,15 @@ export function QualitySelectorList({
                   onSelectAutoAbr();
                 }
               }}
-              className="flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-left text-sm hover:bg-white/10 disabled:opacity-50 aria-pressed:bg-white/15"
+              className={`flex min-h-9 w-full items-center justify-between rounded-lg px-2.5 text-left text-[13px] transition-colors disabled:opacity-50 ${
+                autoSelected ? "bg-white/10 font-medium text-white" : "text-white/80 hover:bg-white/8"
+              }`}
             >
-              <span>Auto</span>
-              {!isOriginalHlsLocked && selectedHeight === null && (
-                <Check className="h-4 w-4 shrink-0 text-red-500" />
-              )}
+              <span>
+                Auto
+                <span className="ml-1.5 text-[11px] font-normal text-white/45">Adaptive</span>
+              </span>
+              {autoSelected && <Check className="h-4 w-4 shrink-0 text-[#E50914]" />}
             </button>
 
             {canSwitchTo4kOriginal && (
@@ -130,11 +167,11 @@ export function QualitySelectorList({
                 disabled={switchingStream}
                 aria-pressed={false}
                 onClick={() => onSelectQualityMode?.("original", null)}
-                className="flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-left text-sm hover:bg-white/10 disabled:opacity-50"
+                className="flex min-h-9 w-full items-center justify-between rounded-lg px-2.5 text-left text-[13px] text-white/80 transition-colors hover:bg-white/8 disabled:opacity-50"
               >
                 <span>
                   2160p (4K)
-                  <span className="ml-1.5 text-[11px] text-zinc-400">Original</span>
+                  <span className="ml-1.5 text-[11px] text-white/45">Original</span>
                 </span>
               </button>
             )}
@@ -145,13 +182,13 @@ export function QualitySelectorList({
                 disabled={switchingStream}
                 aria-pressed
                 onClick={() => onSelectQualityMode?.("original", null)}
-                className="flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-left text-sm hover:bg-white/10 disabled:opacity-50 aria-pressed:bg-white/15"
+                className="flex min-h-9 w-full items-center justify-between rounded-lg bg-white/10 px-2.5 text-left text-[13px] font-medium text-white transition-colors disabled:opacity-50"
               >
                 <span>
                   {formatTierLabel(sessionSourceHeight ?? playingTier ?? 2160)}
-                  <span className="ml-1.5 text-[11px] text-zinc-400">Original</span>
+                  <span className="ml-1.5 text-[11px] font-normal text-white/45">Original</span>
                 </span>
-                <Check className="h-4 w-4 shrink-0 text-red-500" />
+                <Check className="h-4 w-4 shrink-0 text-[#E50914]" />
               </button>
             )}
 
@@ -159,56 +196,76 @@ export function QualitySelectorList({
               uniqueHeights.map((height) => {
                 const tier = getDisplayTierHeight(height, variantTracks);
                 const mbps = formatMbps(variantTracks, height);
-                const active = !isOriginalHlsLocked && selectedHeight === height;
+                const lockedActive = !isOriginalHlsLocked && qualityLocked && selectedHeight === height;
                 return (
                   <button
                     key={height}
                     type="button"
                     disabled={switchingStream}
-                    aria-pressed={active}
+                    aria-pressed={lockedActive}
                     onClick={() => onSelectAbrHeight(height)}
-                    className="flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-left text-sm hover:bg-white/10 disabled:opacity-50 aria-pressed:bg-white/15"
+                    className={`flex min-h-9 w-full items-center justify-between rounded-lg px-2.5 text-left text-[13px] transition-colors disabled:opacity-50 ${
+                      lockedActive ? "bg-white/10 font-medium text-white" : "text-white/80 hover:bg-white/8"
+                    }`}
                   >
                     <span>
-                      Up to {formatTierLabel(tier)}
+                      {formatTierLabel(tier)}
                       {mbps && (
-                        <span className="ml-1.5 font-mono-tech text-[10px] text-zinc-400">
+                        <span className="ml-1.5 font-mono-tech text-[10px] font-normal text-white/40">
                           {mbps}
                         </span>
                       )}
                     </span>
-                    {active && <Check className="h-4 w-4 shrink-0 text-red-500" />}
+                    {lockedActive && <Check className="h-4 w-4 shrink-0 text-[#E50914]" />}
                   </button>
                 );
               })}
-            <p className="px-2 pt-1.5 text-[11px] text-zinc-400">
-              {playingTier ? `Playing at ${formatTierLabel(playingTier)}. ` : ""}
-              {isOriginalHlsLocked
-                ? "Direct original quality."
-                : "Quality adapts to your connection."}
-            </p>
           </div>
         ) : (
-          <p className="px-2 text-sm text-zinc-300">
+          <p className="px-2 text-[13px] text-white/75">
             {playingTier
               ? formatTierLabel(playingTier)
               : sessionSourceHeight
                 ? formatTierLabel(sessionSourceHeight)
-                : "Default quality"}
+                : "Default"}
           </p>
         )}
       </div>
 
+      {onSetVideoFitMode && (
+        <div className="border-t border-white/10 pt-2.5">
+          <p className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-white/50">
+            Screen Fit
+          </p>
+          <div className="grid grid-cols-3 gap-1 px-1">
+            {FIT_OPTIONS.map((opt) => {
+              const active = videoFitMode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => onSetVideoFitMode(opt.value)}
+                  className={`rounded-lg py-1.5 text-xs font-medium transition-colors ${
+                    active
+                      ? "bg-white text-black"
+                      : "bg-white/6 text-white/75 hover:bg-white/12 hover:text-white"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {streams.length > 0 && onSelectStream && (
         <div className="border-t border-white/10 pt-2.5">
-          <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-            <span className="flex items-center gap-1.5">
-              <Film className="h-3.5 w-3.5 text-[#E50914]" />
-              Video sources ({streams.length})
-            </span>
+          <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-semibold uppercase tracking-wider text-white/50">
+            <span>Sources ({streams.length})</span>
             {switchingStream && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E50914]" />}
           </div>
-          <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+          <div className="max-h-36 space-y-0.5 overflow-y-auto pr-0.5">
             {streams.map((stream) => {
               const isActive = Boolean(activeReleaseKey && stream.release_key === activeReleaseKey);
               const detail = formatStreamDetails(stream);
@@ -221,28 +278,67 @@ export function QualitySelectorList({
                   onClick={() => {
                     if (!isActive) onSelectStream(stream);
                   }}
-                  className={`flex min-h-10 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors disabled:opacity-50 ${
-                    isActive
-                      ? "bg-[#E50914]/20 text-white ring-1 ring-[#E50914]/60"
-                      : "bg-white/5 text-zinc-200 hover:bg-white/10"
+                  className={`flex min-h-9 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors disabled:opacity-50 ${
+                    isActive ? "bg-white/12 text-white" : "text-white/75 hover:bg-white/8"
                   }`}
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="rounded bg-[#E50914] px-1.5 py-0.5 font-mono-tech text-[10px] font-bold text-white">
+                      <span className="font-mono-tech text-[11px] font-semibold text-white">
                         {stream.quality}
                       </span>
-                      <span className="truncate font-medium text-white">
-                        {stream.language || stream.source_label}
-                      </span>
+                      {stream.language && (
+                        <span className="truncate text-[11px] text-white/55">{stream.language}</span>
+                      )}
                     </div>
                     {detail && (
-                      <p className="mt-0.5 truncate font-mono-tech text-[10px] text-zinc-400">
-                        {detail}
-                      </p>
+                      <p className="truncate font-mono-tech text-[10px] text-white/40">{detail}</p>
                     )}
                   </div>
                   {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-[#E50914]" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {!viewer && onQueueDownload && downloadableStreams.length > 0 && (
+        <div className="border-t border-white/10 pt-2.5">
+          <p className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-white/50">
+            Download
+          </p>
+          <div className="max-h-36 space-y-0.5 overflow-y-auto pr-0.5">
+            {downloadableStreams.map((stream) => {
+              const queued = downloadQueuedKey === stream.release_key;
+              const meta = [stream.codec, formatBytes(stream.size_bytes), stream.language]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <button
+                  key={`dl-${stream.release_key}`}
+                  type="button"
+                  onClick={() => onQueueDownload(stream)}
+                  className="flex min-h-9 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-mono-tech text-[11px] font-semibold text-white">
+                      {stream.quality}
+                    </span>
+                    {meta && (
+                      <>
+                        {" "}
+                        <span className="ml-1.5 truncate font-mono-tech text-[10px] text-white/45">
+                          {meta}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  {queued ? (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5 shrink-0 text-white/60" />
+                  )}
                 </button>
               );
             })}

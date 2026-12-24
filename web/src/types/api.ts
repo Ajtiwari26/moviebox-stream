@@ -143,6 +143,13 @@ export interface PreparePlayRequest {
   quality_mode?: "adaptive" | "original";
 }
 
+export interface SkipSegment {
+  kind: "intro" | "recap" | "outro" | "post_credits" | string;
+  start_secs: number;
+  end_secs: number;
+  source: string;
+}
+
 export interface PreparePlayResponse {
   session_id: string;
   mode: "shaka" | "hls_transcode";
@@ -158,6 +165,7 @@ export interface PreparePlayResponse {
   quality_mode?: "adaptive" | "original" | string | null;
   audio_tracks: AudioTrackInfo[];
   embedded_subtitles: SubtitleOption[];
+  skip_segments?: SkipSegment[];
   thumb_job_id: string | null;
   thumbnails_vtt_url: string | null;
   source_label?: string;

@@ -60,6 +60,13 @@ fn is_seek_superseded(session_id: &str, epoch: Option<u64>) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeChapter {
+    pub title: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProbeInfo {
     pub duration_secs: Option<f64>,
     pub format_name: String,
@@ -70,6 +77,8 @@ pub struct ProbeInfo {
     pub height: Option<u32>,
     pub audio_tracks: Vec<ProbeAudioTrack>,
     pub subtitle_tracks: Vec<ProbeSubtitleTrack>,
+    #[serde(default)]
+    pub chapters: Vec<ProbeChapter>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,11 +101,23 @@ pub struct ProbeSubtitleTrack {
 }
 
 #[derive(Deserialize)]
+struct FfprobeChapter {
+    #[serde(default)]
+    start_time: Option<String>,
+    #[serde(default)]
+    end_time: Option<String>,
+    #[serde(default)]
+    tags: Option<std::collections::HashMap<String, String>>,
+}
+
+#[derive(Deserialize)]
 struct FfprobeJson {
     #[serde(default)]
     format: Option<FfprobeFormat>,
     #[serde(default)]
     streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    chapters: Vec<FfprobeChapter>,
 }
 
 #[derive(Deserialize)]
@@ -442,6 +463,7 @@ async fn probe_media_with_limits(
         "json",
         "-show_format",
         "-show_streams",
+        "-show_chapters",
     ]);
     apply_input_headers(&mut cmd, url_or_path, headers);
     cmd.arg(url_or_path);
@@ -533,6 +555,30 @@ async fn probe_media_with_limits(
         }
     }
 
+    let chapters: Vec<ProbeChapter> = parsed
+        .chapters
+        .into_iter()
+        .filter_map(|ch| {
+            let start = ch.start_time.as_deref()?.parse::<f64>().ok()?;
+            let end = ch.end_time.as_deref()?.parse::<f64>().ok()?;
+            if !start.is_finite() || !end.is_finite() || end <= start {
+                return None;
+            }
+            let title = ch
+                .tags
+                .unwrap_or_default()
+                .into_iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("title"))
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default();
+            Some(ProbeChapter {
+                title,
+                start_secs: start,
+                end_secs: end,
+            })
+        })
+        .collect();
+
     Some(ProbeInfo {
         duration_secs,
         format_name,
@@ -541,6 +587,7 @@ async fn probe_media_with_limits(
         height: video_height,
         audio_tracks,
         subtitle_tracks,
+        chapters,
     })
 }
 
@@ -664,9 +711,9 @@ const RUNG_1080: HlsRung = HlsRung {
     max_w: 1920,
     max_h: 1080,
     height_label: 1080,
-    bitrate_k: 4000,
-    maxrate_k: 5200,
-    bufsize_k: 8000,
+    bitrate_k: 5500,
+    maxrate_k: 7000,
+    bufsize_k: 11000,
 };
 const RUNG_2160: HlsRung = HlsRung {
     name: "v2160",
@@ -1489,22 +1536,24 @@ async fn spawn_hls_ffmpeg(
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| {
                     if active_rungs.len() >= 3 {
-                        "ultrafast".to_string()
+                        "superfast".to_string()
                     } else {
                         "veryfast".to_string()
                     }
                 });
+            // Keep CABAC + B-frames enabled (no -tune zerolatency) for noticeably sharper
+            // 1080p per bit, with a small 10-frame lookahead to keep startup snappy.
             cmd.args([
                 "-c:v",
                 "libx264",
                 "-preset",
                 &preset,
-                "-tune",
-                "zerolatency",
                 "-pix_fmt",
                 "yuv420p",
                 "-bf",
-                "0",
+                "2",
+                "-rc-lookahead",
+                "10",
                 "-g",
                 "60",
                 "-sc_threshold",

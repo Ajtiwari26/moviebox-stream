@@ -182,7 +182,7 @@ function AppShell({ account }: { account: AuthStatusResponse | null }) {
         <Routes>
           <Route path="/" element={<HomePage />} />
           <Route path="/details/:provider/:id" element={<DetailsPage viewer={viewer} />} />
-          <Route path="/watch/:provider/:id" element={<WatchPage />} />
+          <Route path="/watch/:provider/:id" element={<WatchPage viewer={viewer} />} />
           <Route path="/live" element={<LiveTvPage viewer={viewer} />} />
           <Route path="/favorites" element={<FavoritesPage />} />
           <Route path="/downloads" element={viewer ? <HomePage /> : <DownloadsPage onJobsChange={syncDownloadsList} />} />

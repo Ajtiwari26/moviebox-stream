@@ -9,6 +9,7 @@ import type {
   PlayerStatusResponse,
   PreparePlayRequest,
   PreparePlayResponse,
+  SkipSegment,
   StreamsResponse,
   ThumbEvent,
   TitleDetailsResponse,
@@ -203,6 +204,26 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  getSkipSegments: (params: {
+    title?: string;
+    subject_id?: string;
+    imdb_id?: string;
+    season?: number;
+    episode?: number;
+    is_movie?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.title) qs.set("title", params.title);
+    if (params.subject_id) qs.set("subject_id", params.subject_id);
+    if (params.imdb_id) qs.set("imdb_id", params.imdb_id);
+    if (params.season !== undefined) qs.set("season", String(params.season));
+    if (params.episode !== undefined) qs.set("episode", String(params.episode));
+    if (params.is_movie !== undefined) qs.set("is_movie", String(params.is_movie));
+    return reqJson<{ imdb_id: string | null; segments: SkipSegment[] }>(
+      `/api/skip-segments?${qs.toString()}`,
+    );
+  },
 
   getPlayerStatus: (sid: string) =>
     reqJson<PlayerStatusResponse>(`/api/player/${encodeURIComponent(sid)}/status`),

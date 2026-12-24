@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   ArrowLeft,
   Gauge,
+  Layers,
   Loader2,
+  Lock,
   Maximize,
   Minimize,
   Pause,
@@ -13,9 +15,10 @@ import {
   RotateCw,
   Scan,
   Settings,
-  SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Subtitles,
+  Unlock,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -25,21 +28,29 @@ import type {
   AudioDubOption,
   Episode,
   PreparePlayResponse,
+  Season,
   StreamOption,
   SubtitleOption,
 } from "../../types/api";
 import { formatTime } from "../../utils/format";
-import { parseThumbnailSpritesVtt, type ThumbnailCue } from "../../utils/vttParser";
+import { parseThumbnailSpritesVtt, type ThumbnailCue, type VttCue } from "../../utils/vttParser";
 import { AudioSubtitleMenu, type UnifiedAudioOption } from "./AudioSubtitleMenu";
+import { EpisodesDrawer } from "./EpisodesDrawer";
 import { bufferedAhead, nextCeiling } from "./playbackPolicy";
 import { getDisplayTierHeight, QualitySelectorList } from "./QualityMenu";
 import { SeekbarWithPreview } from "./SeekbarWithPreview";
+import {
+  activeSkipSegment,
+  detectSubtitleSkipSegments,
+  mergeSkipSegments,
+  skipLabel,
+  type SkipSegment,
+} from "./skipSegments";
 import { SubtitleOverlay } from "./SubtitleOverlay";
 import { UpNextOverlay } from "./UpNextOverlay";
 import {
   computeVideoScale,
   detectFrameMargins,
-  nextVideoFitMode,
   videoFitLabel,
   type FrameMargins,
   type VideoFitMode,
@@ -93,8 +104,14 @@ interface NetflixPlayerProps {
   prevEpisode?: Episode | null;
   nextEpisode?: Episode | null;
   onSwitchEpisode?: (ep: Episode) => void;
+  seasons?: Season[];
+  skipSegments?: SkipSegment[];
+  viewer?: boolean;
+  onQueueDownload?: (stream: StreamOption) => void;
   selectedHeight: number | null;
   setSelectedHeight: (value: number | null) => void;
+  qualityLocked?: boolean;
+  setQualityLocked?: (locked: boolean) => void;
   onBack: () => void;
 }
 
@@ -124,8 +141,14 @@ export function NetflixPlayer({
   prevEpisode,
   nextEpisode,
   onSwitchEpisode,
+  seasons = [],
+  skipSegments: skipSegmentsProp = [],
+  viewer = false,
+  onQueueDownload,
   selectedHeight,
   setSelectedHeight,
+  qualityLocked: qualityLockedProp,
+  setQualityLocked: setQualityLockedProp,
   onBack,
 }: NetflixPlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -205,6 +228,35 @@ export function NetflixPlayer({
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [episodesOpen, setEpisodesOpen] = useState(false);
+  const [screenLocked, setScreenLocked] = useState(false);
+  const [unlockHintVisible, setUnlockHintVisible] = useState(false);
+  const [downloadQueuedKey, setDownloadQueuedKey] = useState<string | null>(null);
+  const [internalQualityLocked, setInternalQualityLocked] = useState(false);
+  const [subtitleCues, setSubtitleCues] = useState<VttCue[]>([]);
+  const [doubleTapRipple, setDoubleTapRipple] = useState<{ side: "left" | "right"; label: string } | null>(null);
+  const [volumeHover, setVolumeHover] = useState(false);
+
+  const qualityLocked = qualityLockedProp ?? internalQualityLocked;
+  const setQualityLocked = useCallback(
+    (next: boolean) => {
+      if (setQualityLockedProp) setQualityLockedProp(next);
+      else setInternalQualityLocked(next);
+    },
+    [setQualityLockedProp],
+  );
+
+  const qualityLockedRef = useRef(qualityLocked);
+  qualityLockedRef.current = qualityLocked;
+  const selectedHeightRef = useRef(selectedHeight);
+  selectedHeightRef.current = selectedHeight;
+  const pendingLockConfirmRef = useRef<number | null>(null);
+  const lockTimerRef = useRef<number | null>(null);
+  const rippleTimerRef = useRef<number | null>(null);
+  const touchTapTimerRef = useRef<number | null>(null);
+  const lastTouchTapRef = useRef<{ at: number; x: number } | null>(null);
+  const lastTouchPointerAtRef = useRef(0);
+  const downloadTimerRef = useRef<number | null>(null);
 
   const [shakaAudioTracks, setShakaAudioTracks] = useState<shaka.extern.AudioTrack[]>([]);
   const [shakaTextTracks, setShakaTextTracks] = useState<shaka.extern.TextTrack[]>([]);
@@ -302,6 +354,22 @@ export function NetflixPlayer({
       if (seekDebounceTimerRef.current !== null) {
         window.clearTimeout(seekDebounceTimerRef.current);
         seekDebounceTimerRef.current = null;
+      }
+      if (lockTimerRef.current !== null) {
+        window.clearTimeout(lockTimerRef.current);
+        lockTimerRef.current = null;
+      }
+      if (rippleTimerRef.current !== null) {
+        window.clearTimeout(rippleTimerRef.current);
+        rippleTimerRef.current = null;
+      }
+      if (touchTapTimerRef.current !== null) {
+        window.clearTimeout(touchTapTimerRef.current);
+        touchTapTimerRef.current = null;
+      }
+      if (downloadTimerRef.current !== null) {
+        window.clearTimeout(downloadTimerRef.current);
+        downloadTimerRef.current = null;
       }
     };
   }, []);
@@ -805,6 +873,24 @@ export function NetflixPlayer({
         pendingSeekRef.current = null;
         applyMediaPrefs();
 
+        // Re-apply explicit locked quality rung immediately after a reload/seek.
+        if (qualityLockedRef.current && selectedHeightRef.current !== null) {
+          const lockedH = selectedHeightRef.current;
+          const tracks = player.getVariantTracks();
+          const activeT = tracks.find((t) => t.active);
+          const lockedTarget =
+            tracks.find(
+              (t) =>
+                t.height === lockedH &&
+                (!activeT || (t.audioId === activeT.audioId && t.language === activeT.language)),
+            ) ?? tracks.find((t) => t.height === lockedH);
+          player.configure({ abr: { enabled: false, restrictions: { maxHeight: Infinity } } });
+          if (lockedTarget && !lockedTarget.active) {
+            player.selectVariantTrack(lockedTarget, true, 0.5);
+          }
+          ceilingRef.current = lockedH;
+        }
+
         // Re-apply preferred composite audio track identity (fallback to language match).
         if (preferredAudioIdRef.current || preferredAudioLangRef.current) {
           const tracks = player.getAudioTracks();
@@ -934,14 +1020,12 @@ export function NetflixPlayer({
     if (!v) return;
     if (v.paused) {
       v.play().catch(() => undefined);
-      flashBadge("Play");
     } else {
       v.pause();
       persistProgress(false);
-      flashBadge("Paused");
     }
     revealHud();
-  }, [flashBadge, persistProgress, revealHud]);
+  }, [persistProgress, revealHud]);
 
   const triggerMirrorFailover = useCallback(
     (reason: string): boolean => {
@@ -1123,24 +1207,38 @@ export function NetflixPlayer({
     flashBadge(v.muted ? "Muted" : "Unmuted");
   }, [flashBadge]);
 
-  const cycleVideoFitMode = useCallback(() => {
-    setVideoFitMode((prev) => {
-      const next = nextVideoFitMode(prev);
+  const setExplicitVideoFitMode = useCallback(
+    (mode: VideoFitMode) => {
+      setVideoFitMode(mode);
       try {
-        localStorage.setItem("moviebox_video_fit_mode", next);
+        localStorage.setItem("moviebox_video_fit_mode", mode);
       } catch {
         // ignore storage errors
       }
       flashBadge(
-        next === "auto"
+        mode === "auto"
           ? "Smart Fit"
-          : next === "fill"
+          : mode === "fill"
             ? "Fill Screen"
             : "Original Fit",
       );
-      return next;
-    });
-  }, [flashBadge]);
+    },
+    [flashBadge],
+  );
+
+  const handleQueueDownloadClick = useCallback(
+    (stream: StreamOption) => {
+      if (!onQueueDownload) return;
+      onQueueDownload(stream);
+      setDownloadQueuedKey(stream.release_key);
+      if (downloadTimerRef.current !== null) window.clearTimeout(downloadTimerRef.current);
+      downloadTimerRef.current = window.setTimeout(() => {
+        downloadTimerRef.current = null;
+        setDownloadQueuedKey(null);
+      }, 2200);
+    },
+    [onQueueDownload],
+  );
 
   // Track player viewport dimensions for exact windowbox Smart Fit & Fill scaling.
   useEffect(() => {
@@ -1289,11 +1387,62 @@ export function NetflixPlayer({
     onSwitchEpisode(nextEpisode);
   }, [upNextCountdown, nearEnd, nextEpisode, onSwitchEpisode, persistProgress, playing, buffering]);
 
+  const anyMenuOpen = qualityMenuOpen || speedMenuOpen || audioMenuOpen || episodesOpen;
+
+  // Knot Stage 2 subtitle-gap skip segments merged behind Stage 1 (IntroDB / chapters).
+  const subtitleSkipFallback = useMemo(
+    () => detectSubtitleSkipSegments(subtitleCues, duration, isSeries),
+    [subtitleCues, duration, isSeries],
+  );
+
+  const allSkipSegments = useMemo(
+    () =>
+      mergeSkipSegments(
+        [...(session.skip_segments ?? []), ...skipSegmentsProp],
+        subtitleSkipFallback,
+      ),
+    [session.skip_segments, skipSegmentsProp, subtitleSkipFallback],
+  );
+
+  const activeSkip = useMemo(
+    () => activeSkipSegment(allSkipSegments, currentTime),
+    [allSkipSegments, currentTime],
+  );
+
+  const triggerSkip = useCallback(() => {
+    if (!activeSkip) return;
+    if (activeSkip.kind === "outro" && nextEpisode && onSwitchEpisode) {
+      persistProgress(true);
+      onSwitchEpisode(nextEpisode);
+      return;
+    }
+    handleSeek(activeSkip.end_secs);
+    flashBadge(skipLabel(activeSkip.kind));
+  }, [activeSkip, flashBadge, handleSeek, nextEpisode, onSwitchEpisode, persistProgress]);
+
+  const handleCuesLoaded = useCallback((cues: VttCue[]) => {
+    setSubtitleCues(cues);
+  }, []);
+
+  const revealUnlockHint = useCallback(() => {
+    setUnlockHintVisible(true);
+    if (lockTimerRef.current !== null) window.clearTimeout(lockTimerRef.current);
+    lockTimerRef.current = window.setTimeout(() => {
+      lockTimerRef.current = null;
+      setUnlockHintVisible(false);
+    }, 2500);
+  }, []);
+
+  const isCompact =
+    viewportSize.w < 768 || (viewportSize.h > 0 && viewportSize.h <= 520 && viewportSize.w < 1024);
+  const remainingSecs = duration > 0 ? Math.max(0, duration - currentTime) : 0;
+
   // Global keyboard shortcuts (Netflix + pro player feel)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (screenLocked && e.key !== "Escape") return;
 
       switch (e.key) {
         case " ":
@@ -1332,6 +1481,13 @@ export function NetflixPlayer({
             flashBadge(`Vol ${Math.round(nv * 100)}%`);
           }
           break;
+        case "s":
+        case "S":
+          if (activeSkip) {
+            e.preventDefault();
+            triggerSkip();
+          }
+          break;
         case "m":
         case "M":
           e.preventDefault();
@@ -1348,6 +1504,7 @@ export function NetflixPlayer({
           setAudioMenuOpen((p) => !p);
           setSpeedMenuOpen(false);
           setQualityMenuOpen(false);
+          setEpisodesOpen(false);
           revealHud();
           break;
         case "[":
@@ -1382,6 +1539,7 @@ export function NetflixPlayer({
           setAudioMenuOpen(false);
           setSpeedMenuOpen(false);
           setQualityMenuOpen(false);
+          setEpisodesOpen(false);
           break;
       }
     };
@@ -1389,16 +1547,19 @@ export function NetflixPlayer({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    activeSkip,
     flashBadge,
     nextEpisode,
     onSwitchEpisode,
     prevEpisode,
     revealHud,
+    screenLocked,
     skipBy,
     styles.syncOffsetSecs,
     toggleFullscreen,
     toggleMute,
     togglePlay,
+    triggerSkip,
     updateStyle,
   ]);
 
@@ -1499,6 +1660,73 @@ export function NetflixPlayer({
     variantTracks,
   ]);
 
+  const applyQualitySelection = useCallback(
+    (height: number | null, locked: boolean) => {
+      setSelectedHeight(height);
+      setQualityLocked(locked);
+      setQualityMenuOpen(false);
+
+      const player = shakaRef.current;
+      const video = videoRef.current;
+      if (!player) return;
+
+      if (locked && height !== null) {
+        const tracks = player.getVariantTracks();
+        const current = tracks.find((t) => t.active);
+        const target =
+          tracks.find(
+            (t) =>
+              t.height === height &&
+              (!current || (t.audioId === current.audioId && t.language === current.language)),
+          ) ?? tracks.find((t) => t.height === height);
+        const tier = getDisplayTierHeight(height, tracks);
+        const tierLabel = tier >= 2160 ? "4K" : `${tier}p`;
+
+        pendingLockConfirmRef.current = height;
+        ceilingRef.current = height;
+        lastStepRef.current = performance.now();
+        player.configure({ abr: { enabled: false, restrictions: { maxHeight: Infinity } } });
+        if (target && !target.active) {
+          flashBadge(`Switching to ${tierLabel}…`);
+          player.selectVariantTrack(target, true, 0.5);
+        } else if (video && video.videoWidth > 0 && video.videoHeight > 0) {
+          pendingLockConfirmRef.current = null;
+          flashBadge(`${tierLabel} (${video.videoWidth}×${video.videoHeight})`);
+        } else {
+          flashBadge(`${tierLabel} locked`);
+        }
+        return;
+      }
+
+      // Return smoothly to adaptive Auto mode
+      pendingLockConfirmRef.current = null;
+      player.configure({ abr: { enabled: true } });
+      if (uniqueHeights.length > 0 && video) {
+        const ahead = bufferedAhead(video.buffered, video.currentTime) / Math.max(0.1, video.playbackRate);
+        const stable = stableSinceRef.current ? (performance.now() - stableSinceRef.current) / 1000 : 0;
+        const cap = nextCeiling(uniqueHeights, ceilingRef.current, null, ahead, stable);
+        ceilingRef.current = cap;
+        player.configure({ abr: { restrictions: { maxHeight: cap } } });
+      }
+      flashBadge("Auto quality");
+    },
+    [flashBadge, setQualityLocked, setSelectedHeight, uniqueHeights],
+  );
+
+  // Confirm locked quality switch once decoded frame matches the requested rung.
+  useEffect(() => {
+    const targetH = pendingLockConfirmRef.current;
+    if (targetH === null || !qualityLocked) return;
+    const matchesNative = nativeHeight !== null && Math.abs(nativeHeight - targetH) <= 24;
+    const matchesActive = activeVariantHeight !== null && activeVariantHeight === targetH;
+    if (matchesNative && matchesActive && nativeSize.w > 0 && nativeSize.h > 0) {
+      pendingLockConfirmRef.current = null;
+      const tier = getDisplayTierHeight(targetH, variantTracks);
+      const tierLabel = tier >= 2160 ? "4K" : `${tier}p`;
+      flashBadge(`${tierLabel} (${nativeSize.w}×${nativeSize.h})`);
+    }
+  }, [activeVariantHeight, flashBadge, nativeHeight, nativeSize.h, nativeSize.w, qualityLocked, variantTracks]);
+
   useEffect(() => {
     const video = videoRef.current;
     const player = shakaRef.current;
@@ -1508,27 +1736,44 @@ export function NetflixPlayer({
       const ahead = bufferedAhead(video.buffered, video.currentTime) / Math.max(0.1, video.playbackRate);
       const now = performance.now();
       const stable = stableSinceRef.current ? (now - stableSinceRef.current) / 1000 : 0;
-      const cap = nextCeiling(uniqueHeights, ceilingRef.current, selectedHeight, ahead, stable);
-      // Keep the opening queue short so low-resolution frames do not delay
-      // the first upgrade, then aggressively buffer 30-40s ahead and require
-      // a 2.5s cushion after any rebuffer to prevent stop-and-play oscillation.
       if (stable >= 1.5 && !bufferExpandedRef.current) {
         bufferExpandedRef.current = true;
         player.configure({ streaming: { bufferingGoal: 40, rebufferingGoal: 2.5 } });
       }
+      // Respect explicit quality lock: never re-enable ABR or overwrite the user's chosen rung.
+      if (qualityLocked && selectedHeight !== null) {
+        player.configure({ abr: { enabled: false, restrictions: { maxHeight: Infinity } } });
+        const tracks = player.getVariantTracks();
+        const current = tracks.find((t) => t.active);
+        if (current?.height !== selectedHeight) {
+          const target =
+            tracks.find(
+              (t) =>
+                t.height === selectedHeight &&
+                (!current || (t.audioId === current.audioId && t.language === current.language)),
+            ) ?? tracks.find((t) => t.height === selectedHeight);
+          if (target) {
+            ceilingRef.current = selectedHeight;
+            player.selectVariantTrack(target, true, 0.5);
+          }
+        }
+        return;
+      }
+
+      const cap = nextCeiling(uniqueHeights, ceilingRef.current, selectedHeight, ahead, stable);
       if (cap === ceilingRef.current || (cap > ceilingRef.current && now - lastStepRef.current < 1200)) return;
       ceilingRef.current = cap;
       lastStepRef.current = now;
-      player.configure({ abr: { restrictions: { maxHeight: cap } } });
-      // Apply a new cap immediately when safe. Keep the active language
-      // and a few seconds of playable frames while the next segments arrive.
+      player.configure({ abr: { enabled: true, restrictions: { maxHeight: cap } } });
       const tracks = player.getVariantTracks();
-      const current = tracks.find(t => t.active);
+      const current = tracks.find((t) => t.active);
       if (!current?.height || current.height === cap) return;
-      const target = tracks.find(t => t.height === cap && t.audioId === current.audioId &&
-        t.language === current.language);
+      const target = tracks.find(
+        (t) => t.height === cap && t.audioId === current.audioId && t.language === current.language,
+      );
       if (!target) return;
-      const canUpgrade = target.bandwidth > 0 &&
+      const canUpgrade =
+        target.bandwidth > 0 &&
         target.bandwidth * video.playbackRate <= player.getStats().estimatedBandwidth * 0.72;
       if (current.height > cap || canUpgrade) {
         player.configure({ abr: { enabled: false } });
@@ -1542,12 +1787,10 @@ export function NetflixPlayer({
     update();
     const timer = window.setInterval(update, 500);
     return () => window.clearInterval(timer);
-  }, [uniqueHeights, selectedHeight, playUrl]);
+  }, [uniqueHeights, selectedHeight, qualityLocked, playUrl]);
 
-  const selectQuality = (height: number | null) => {
-    setSelectedHeight(height);
-    setQualityMenuOpen(false);
-  };
+  const selectAutoQuality = () => applyQualitySelection(null, false);
+  const selectLockedQuality = (height: number) => applyQualitySelection(height, true);
 
   const handleSelectAudio = (opt: UnifiedAudioOption) => {
     if (opt.kind === "dub") {
@@ -1587,21 +1830,149 @@ export function NetflixPlayer({
     }
   }, []);
 
+  const triggerDoubleTapRipple = useCallback((side: "left" | "right", label: string) => {
+    setDoubleTapRipple({ side, label });
+    if (rippleTimerRef.current !== null) window.clearTimeout(rippleTimerRef.current);
+    rippleTimerRef.current = window.setTimeout(() => {
+      rippleTimerRef.current = null;
+      setDoubleTapRipple(null);
+    }, 550);
+  }, []);
+
+  const closeAllMenus = useCallback(() => {
+    setQualityMenuOpen(false);
+    setSpeedMenuOpen(false);
+    setAudioMenuOpen(false);
+    setEpisodesOpen(false);
+  }, []);
+
+  const hasQualityOptions =
+    uniqueHeights.length > 0 ||
+    nativeHeight !== null ||
+    streams.length > 0 ||
+    (sessionSourceHeight ?? 0) > 0;
+
+  const qualityPanelContent = (
+    <QualitySelectorList
+      streams={streams}
+      activeReleaseKey={activeReleaseKey}
+      switchingStream={switchingStream}
+      onSelectStream={
+        onSelectStream
+          ? (stream) => {
+              setQualityMenuOpen(false);
+              onSelectStream(stream, currentTimeRef.current);
+            }
+          : undefined
+      }
+      uniqueHeights={uniqueHeights}
+      variantTracks={variantTracks}
+      selectedHeight={selectedHeight}
+      qualityLocked={qualityLocked}
+      activeAbrHeight={activeVariantHeight}
+      nativeHeight={nativeHeight}
+      nativeSize={nativeSize}
+      sessionSourceHeight={sessionSourceHeight}
+      sessionQualityMode={sessionQualityMode}
+      isHlsTranscode={session.mode === "hls_transcode"}
+      onSelectAutoAbr={selectAutoQuality}
+      onSelectAbrHeight={selectLockedQuality}
+      onSelectQualityMode={
+        onSelectQualityMode
+          ? (mode, ceilingHeight) => {
+              setQualityMenuOpen(false);
+              setQualityLocked(mode === "original" || ceilingHeight !== null);
+              onSelectQualityMode(mode, ceilingHeight, currentTimeRef.current);
+            }
+          : undefined
+      }
+      videoFitMode={videoFitMode}
+      onSetVideoFitMode={setExplicitVideoFitMode}
+      viewer={viewer}
+      onQueueDownload={onQueueDownload ? handleQueueDownloadClick : undefined}
+      downloadQueuedKey={downloadQueuedKey}
+    />
+  );
+
+  const showControls = !screenLocked && (hudVisible || !playing || anyMenuOpen);
+  const showCenterTransport =
+    !screenLocked &&
+    !fatalError &&
+    !showSpinner &&
+    !switchingStream &&
+    !seekingLabel &&
+    !tapToStart &&
+    !anyMenuOpen &&
+    (isCompact ? showControls : !playing);
+
   return (
     <div
       ref={containerRef}
-      onMouseMove={revealHud}
-      onTouchStart={revealHud}
+      onMouseMove={(e) => {
+        if (!screenLocked && e.movementX !== 0) revealHud();
+      }}
+      onPointerUp={(e) => {
+        if (e.pointerType !== "touch") return;
+        lastTouchPointerAtRef.current = performance.now();
+        if (screenLocked) {
+          revealUnlockHint();
+          return;
+        }
+        if (anyMenuOpen) {
+          closeAllMenus();
+          return;
+        }
+        const rect = containerRef.current?.getBoundingClientRect();
+        const relX = rect && rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+        const now = performance.now();
+        const prev = lastTouchTapRef.current;
+        if (prev && now - prev.at < 280 && Math.abs(prev.x - relX) < 0.25 && (relX < 0.35 || relX > 0.65)) {
+          lastTouchTapRef.current = null;
+          if (touchTapTimerRef.current !== null) {
+            window.clearTimeout(touchTapTimerRef.current);
+            touchTapTimerRef.current = null;
+          }
+          if (relX < 0.35) {
+            skipBy(-10);
+            triggerDoubleTapRipple("left", "-10s");
+          } else {
+            skipBy(10);
+            triggerDoubleTapRipple("right", "+10s");
+          }
+          return;
+        }
+        lastTouchTapRef.current = { at: now, x: relX };
+        if (touchTapTimerRef.current !== null) window.clearTimeout(touchTapTimerRef.current);
+        touchTapTimerRef.current = window.setTimeout(() => {
+          touchTapTimerRef.current = null;
+          setHudVisible((v) => {
+            const next = !v;
+            if (next) {
+              if (idleTimerRef.current !== null) window.clearTimeout(idleTimerRef.current);
+              idleTimerRef.current = window.setTimeout(() => {
+                idleTimerRef.current = null;
+                setHudVisible(false);
+              }, 3500);
+            }
+            return next;
+          });
+        }, 230);
+      }}
       onClick={() => {
-        if (qualityMenuOpen || speedMenuOpen || audioMenuOpen) {
-          setQualityMenuOpen(false);
-          setSpeedMenuOpen(false);
-          setAudioMenuOpen(false);
+        // Ignore synthetic click emitted immediately after a touch tap.
+        if (performance.now() - lastTouchPointerAtRef.current < 450) return;
+        if (screenLocked) {
+          revealUnlockHint();
+          return;
+        }
+        if (anyMenuOpen) {
+          closeAllMenus();
           return;
         }
         togglePlay();
       }}
-      onDoubleClick={e => {
+      onDoubleClick={(e) => {
+        if (screenLocked) return;
         if (e.target === videoRef.current) toggleFullscreen();
       }}
       className="stream-player fixed inset-0 flex select-none items-center justify-center overflow-hidden bg-black"
@@ -1727,26 +2098,113 @@ export function NetflixPlayer({
         currentTime={currentTime}
         startOffsetSecs={startOffset}
         styles={styles}
-        controlsVisible={hudVisible || !playing || audioMenuOpen || qualityMenuOpen || speedMenuOpen}
+        controlsVisible={showControls}
         bottomClearancePx={bottomClearancePx}
         onAssFallback={() => flashBadge("ASS renderer unavailable — using VTT fallback")}
+        onCuesLoaded={handleCuesLoaded}
       />
 
+      {doubleTapRipple && (
+        <div
+          className={`pointer-events-none absolute inset-y-0 z-20 flex w-1/3 items-center justify-center ${
+            doubleTapRipple.side === "left" ? "left-0" : "right-0"
+          }`}
+        >
+          <div className="flex flex-col items-center gap-1 rounded-full bg-black/35 px-6 py-5 text-white backdrop-blur-sm">
+            {doubleTapRipple.side === "left" ? (
+              <RotateCcw className="h-7 w-7" />
+            ) : (
+              <RotateCw className="h-7 w-7" />
+            )}
+            <span className="font-mono-tech text-xs font-semibold">{doubleTapRipple.label}</span>
+          </div>
+        </div>
+      )}
+
       {tapToStart && !fatalError && (
-        <button type="button" aria-label="Start playback" onClick={e => {
-          e.stopPropagation();
-          if (videoRef.current) startPlayback(videoRef.current);
-        }} className="absolute z-20 rounded-full bg-black/75 p-5 text-white">
-          <Play className="h-9 w-9 fill-current" />
+        <button
+          type="button"
+          aria-label="Start playback"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (videoRef.current) startPlayback(videoRef.current);
+          }}
+          className="absolute z-20 rounded-full bg-black/65 p-5 text-white backdrop-blur-sm"
+        >
+          <Play className="h-10 w-10 fill-current pl-0.5" />
         </button>
       )}
 
-      {/* Buffering & Fatal Mirror Failover Card */}
+      {/* Minimal Netflix Center Transport (naked white glyphs, subtle drop shadow) */}
+      {showCenterTransport && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center gap-12 sm:gap-16"
+        >
+          <button
+            type="button"
+            aria-label="Rewind 10 seconds"
+            onClick={() => skipBy(-10)}
+            className="pointer-events-auto relative flex h-16 w-16 items-center justify-center text-white/90 drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] transition-transform active:scale-90 hover:scale-105 hover:text-white"
+          >
+            <RotateCcw className="h-11 w-11 stroke-[1.5]" />
+            <span className="absolute mt-1 font-mono-tech text-[11px] font-bold">10</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label={playing ? "Pause" : "Play"}
+            onClick={togglePlay}
+            className="pointer-events-auto flex h-20 w-20 items-center justify-center text-white drop-shadow-[0_4px_14px_rgba(0,0,0,0.9)] transition-transform active:scale-90 hover:scale-105"
+          >
+            {playing ? (
+              <Pause className="h-14 w-14 fill-white stroke-[1]" />
+            ) : (
+              <Play className="h-14 w-14 fill-white stroke-[1] pl-1" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            aria-label="Forward 10 seconds"
+            onClick={() => skipBy(10)}
+            className="pointer-events-auto relative flex h-16 w-16 items-center justify-center text-white/90 drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)] transition-transform active:scale-90 hover:scale-105 hover:text-white"
+          >
+            <RotateCw className="h-11 w-11 stroke-[1.5]" />
+            <span className="absolute mt-1 font-mono-tech text-[11px] font-bold">10</span>
+          </button>
+        </div>
+      )}
+
+      {/* Screen Lock Unlock Pill */}
+      {screenLocked && unlockHintVisible && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          className="absolute bottom-8 left-1/2 z-40 -translate-x-1/2"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setScreenLocked(false);
+              setUnlockHintVisible(false);
+              revealHud();
+            }}
+            className="inline-flex items-center gap-2 rounded-full bg-white px-5 py-2.5 text-sm font-semibold text-black shadow-2xl transition-transform active:scale-95"
+          >
+            <Unlock className="h-4 w-4" />
+            Tap to Unlock
+          </button>
+        </div>
+      )}
+
+      {/* Buffering Indicator */}
       {(showSpinner || switchingStream || seekingLabel) && !fatalError && (
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-          <div className="flex items-center gap-2.5 rounded-full bg-black/70 px-5 py-3 text-sm font-medium text-white backdrop-blur-md">
+          <div className="flex items-center gap-2.5 rounded-full bg-black/65 px-5 py-2.5 text-sm font-medium text-white backdrop-blur-md">
             <Loader2 className="h-5 w-5 animate-spin text-[#E50914]" />
-            {switchingStream ? "Switching quality..." : seekingLabel ?? "Buffering stream..."}
+            {switchingStream ? "Switching quality…" : seekingLabel ?? "Buffering…"}
           </div>
         </div>
       )}
@@ -1793,8 +2251,8 @@ export function NetflixPlayer({
       )}
 
       {feedbackBadge && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-          <div className="rounded-2xl border border-white/15 bg-black/75 px-5 py-2.5 font-display text-lg font-bold text-white shadow-2xl backdrop-blur-md">
+        <div className="pointer-events-none absolute left-1/2 top-14 z-30 -translate-x-1/2">
+          <div className="rounded-full bg-black/70 px-4 py-1.5 text-xs font-medium tracking-wide text-white shadow-lg backdrop-blur-md">
             {feedbackBadge}
           </div>
         </div>
@@ -1803,7 +2261,7 @@ export function NetflixPlayer({
       {/* Up Next Countdown Card */}
       {nextEpisode && onSwitchEpisode && (
         <UpNextOverlay
-          visible={nearEnd}
+          visible={nearEnd && !screenLocked}
           countdownSecs={upNextCountdown}
           nextEpisode={nextEpisode}
           posterUrl={coverUrl}
@@ -1815,58 +2273,141 @@ export function NetflixPlayer({
         />
       )}
 
-      {/* Top Gradient HUD */}
+      {/* Top Whisper Scrim HUD (naked icons, zero boxes) */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`stream-top absolute inset-x-0 top-0 z-30 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/45 to-transparent px-6 py-5 transition-opacity duration-300 ${
-          hudVisible || !playing || audioMenuOpen || qualityMenuOpen || speedMenuOpen
-            ? "opacity-100"
-            : "pointer-events-none opacity-0"
+        onPointerUp={(e) => e.stopPropagation()}
+        className={`stream-top absolute inset-x-0 top-0 z-30 flex items-center justify-between bg-gradient-to-b from-black/65 via-black/25 to-transparent pb-8 transition-opacity duration-300 ${
+          showControls ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 items-center">
           <button
             type="button"
+            aria-label="Back"
             onClick={() => {
               persistProgress(false);
               onBack();
             }}
-            className="flex items-center gap-2 rounded-full border border-white/15 bg-black/55 px-4 py-2 text-sm font-medium text-white backdrop-blur-md transition-colors hover:bg-white/15"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-white/95 drop-shadow transition-transform active:scale-90 hover:bg-white/10 hover:text-white"
           >
-            <ArrowLeft className="h-4 w-4" />
-            Back
+            <ArrowLeft className="h-6 w-6 stroke-[1.8]" />
           </button>
-
-          <div className="min-w-0">
-            <h1 className="truncate font-display text-base font-bold text-white drop-shadow md:text-xl">
-              {title}
-            </h1>
-            {subtitleLabel && (
-              <p className="truncate font-mono-tech text-xs text-[#D4D4D8]">{subtitleLabel}</p>
-            )}
-          </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        {isCompact && (
+          <div className="mx-3 min-w-0 flex-1 text-center">
+            <h1 className="truncate font-display text-sm font-semibold text-white drop-shadow">
+              {subtitleLabel || title}
+            </h1>
+            {subtitleLabel && (
+              <p className="truncate text-[11px] text-white/65">{title}</p>
+            )}
+          </div>
+        )}
+
+        <div className="flex shrink-0 items-center gap-2">
           {session.is_preview_sample && (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 font-mono-tech text-xs font-semibold text-amber-300 backdrop-blur-md">
-              <AlertTriangle className="h-3.5 w-3.5" />
-              Preview
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 font-mono-tech text-[11px] font-medium text-amber-200 backdrop-blur-sm">
+              <AlertTriangle className="h-3 w-3" />
+              Sample
             </span>
+          )}
+          {isCompact && hasQualityOptions && (
+            <button
+              type="button"
+              aria-label={`Quality settings (${qualityButtonLabel})`}
+              onClick={() => {
+                setQualityMenuOpen((p) => !p);
+                setSpeedMenuOpen(false);
+                setAudioMenuOpen(false);
+                setEpisodesOpen(false);
+              }}
+              className="flex h-10 w-10 items-center justify-center rounded-full text-white/95 drop-shadow transition-transform active:scale-90 hover:bg-white/10"
+            >
+              <SlidersHorizontal className="h-5 w-5 stroke-[1.8]" />
+            </button>
           )}
         </div>
       </div>
 
       {/* Non-blocking Fallback Notice */}
       {playerError && (
-        <div className="pointer-events-none absolute left-6 top-20 z-20 rounded-lg border border-amber-500/30 bg-black/80 px-3 py-1.5 text-xs text-amber-300">
-          Switched to direct stream fallback ({playerError})
+        <div className="pointer-events-none absolute left-6 top-16 z-20 rounded-md bg-black/75 px-3 py-1 text-xs text-amber-300 backdrop-blur-sm">
+          Direct stream fallback ({playerError})
+        </div>
+      )}
+
+      {/* Floating Quality / Sources / Screen Fit / Download Popover (Slide-over drawer on mobile) */}
+      {qualityMenuOpen && !screenLocked && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          className={
+            isCompact
+              ? "fixed inset-y-0 right-0 z-50 flex w-[min(320px,86vw)] flex-col border-l border-white/10 bg-[#0d0d11]/95 text-white shadow-2xl backdrop-blur-2xl"
+              : "stream-quality fixed z-40 w-72 max-w-[calc(100vw-24px)] overflow-y-auto rounded-2xl border border-white/12 bg-[#101014]/94 p-3 shadow-2xl backdrop-blur-2xl"
+          }
+        >
+          {isCompact ? (
+            <>
+              <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Playback &amp; Quality
+                </h2>
+                <button
+                  type="button"
+                  aria-label="Close quality menu"
+                  onClick={() => setQualityMenuOpen(false)}
+                  className="rounded-full px-2.5 py-1 text-xs font-medium text-white/70 hover:bg-white/10 hover:text-white"
+                >
+                  Done
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-3">{qualityPanelContent}</div>
+            </>
+          ) : (
+            qualityPanelContent
+          )}
+        </div>
+      )}
+
+      {/* Speed Popover */}
+      {speedMenuOpen && !screenLocked && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          className="fixed bottom-[4.75rem] left-1/2 z-40 w-44 -translate-x-1/2 rounded-2xl border border-white/12 bg-[#101014]/94 p-2 shadow-2xl backdrop-blur-2xl md:left-auto md:right-[max(12px,env(safe-area-inset-right))] md:translate-x-0"
+        >
+          <p className="px-2.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-white/50">
+            Playback Speed
+          </p>
+          <div className="grid grid-cols-3 gap-1">
+            {SPEEDS.map((sp) => (
+              <button
+                key={sp}
+                type="button"
+                onClick={() => {
+                  setPlaybackRate(sp);
+                  if (videoRef.current) videoRef.current.playbackRate = sp;
+                  setSpeedMenuOpen(false);
+                }}
+                className={`rounded-lg py-2 font-mono-tech text-xs transition-colors ${
+                  playbackRate === sp
+                    ? "bg-white font-semibold text-black"
+                    : "text-white/80 hover:bg-white/10"
+                }`}
+              >
+                {sp}x
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
       {/* Subtitles / Audio Popover */}
       <AudioSubtitleMenu
-        open={audioMenuOpen}
+        open={audioMenuOpen && !screenLocked}
         onClose={() => setAudioMenuOpen(false)}
         audioOptions={unifiedAudioOptions}
         onSelectAudio={handleSelectAudio}
@@ -1878,255 +2419,360 @@ export function NetflixPlayer({
         onResetStyles={resetStyles}
       />
 
-      {/* Bottom Netflix HUD Bar */}
+      {/* In-Player Episodes Slide-Over Drawer */}
+      <EpisodesDrawer
+        open={episodesOpen && !screenLocked}
+        onClose={() => setEpisodesOpen(false)}
+        title={title}
+        seasons={seasons}
+        currentSeason={season}
+        currentEpisode={episode}
+        onSelectEpisode={(ep) => {
+          persistProgress(false);
+          onSwitchEpisode?.(ep);
+        }}
+      />
+
+      {/* Skip Intro / Recap Pill (hidden when any drawer/popover or Up Next is visible) */}
+      {activeSkip && !anyMenuOpen && !screenLocked && !fatalError && !nearEnd && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            triggerSkip();
+          }}
+          onPointerUp={(e) => e.stopPropagation()}
+          style={{
+            right: "max(16px, env(safe-area-inset-right))",
+            bottom: `${Math.max(88, bottomClearancePx + 8)}px`,
+          }}
+          className="absolute z-30 rounded-md bg-white px-4 py-2 text-sm font-semibold tracking-tight text-black shadow-xl transition-transform hover:scale-[1.02] hover:bg-white/95 active:scale-95"
+        >
+          {skipLabel(activeSkip.kind)}
+        </button>
+      )}
+
+      {/* Bottom Whisper Scrim HUD */}
       <div
         ref={bottomBarRef}
         onClick={(e) => e.stopPropagation()}
-        className={`stream-bottom absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black via-black/80 to-transparent px-6 pb-5 pt-10 transition-opacity duration-300 ${
-          hudVisible || !playing || audioMenuOpen || qualityMenuOpen || speedMenuOpen
-            ? "opacity-100"
-            : "pointer-events-none opacity-0"
+        onPointerUp={(e) => e.stopPropagation()}
+        className={`stream-bottom absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/82 via-black/38 to-transparent pt-10 transition-opacity duration-300 ${
+          showControls ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
-        <SeekbarWithPreview
-          currentTime={currentTime}
-          duration={duration}
-          bufferedPct={bufferedPct}
-          thumbnails={thumbCues}
-          thumbJobId={session.thumb_job_id}
-          onSeek={handleSeek}
-        />
+        {/* Thin Red/Grey Scrubber Row */}
+        <div className="mb-2 flex items-center gap-3">
+          <SeekbarWithPreview
+            currentTime={currentTime}
+            duration={duration}
+            bufferedPct={bufferedPct}
+            thumbnails={thumbCues}
+            thumbJobId={session.thumb_job_id}
+            skipSegments={allSkipSegments}
+            onSeek={handleSeek}
+          />
+          <span className="shrink-0 font-mono-tech text-xs text-white/85">
+            {isCompact
+              ? formatTime(remainingSecs)
+              : `${formatTime(currentTime)} / ${formatTime(duration)}`}
+          </span>
+        </div>
 
-        <div className="stream-actions flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 sm:gap-3">
+        {isCompact ? (
+          /* Mobile Landscape & Portrait: 5 evenly spaced naked icons with tiny 1-word captions */
+          <div className="flex items-center justify-around pt-1">
             <button
               type="button"
-              onClick={togglePlay}
-              aria-label={playing ? "Pause" : "Play"}
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-[#E50914] text-white shadow-lg shadow-[#E50914]/30 hover:bg-[#f4121e]"
+              onClick={() => {
+                setSpeedMenuOpen((p) => !p);
+                setQualityMenuOpen(false);
+                setAudioMenuOpen(false);
+                setEpisodesOpen(false);
+              }}
+              className="flex flex-col items-center gap-1 px-2 py-1 text-white/90 transition-transform active:scale-90 hover:text-white"
             >
-              {playing ? <Pause className="h-5 w-5 fill-current" /> : <Play className="h-5 w-5 fill-current pl-0.5" />}
+              <Gauge className="h-5 w-5 stroke-[1.6]" />
+              <span className="text-[11px] font-medium">
+                {playbackRate === 1 ? "Speed" : `${playbackRate}x`}
+              </span>
             </button>
 
             <button
               type="button"
-              onClick={() => skipBy(-10)}
-              aria-label="Rewind 10 seconds"
-              title="Rewind 10s (J / Left Arrow)"
-              className="flex h-9 items-center gap-1 rounded-full px-2.5 text-xs font-semibold text-white hover:bg-white/10"
+              onClick={() => {
+                closeAllMenus();
+                setScreenLocked(true);
+                revealUnlockHint();
+              }}
+              className="flex flex-col items-center gap-1 px-2 py-1 text-white/90 transition-transform active:scale-90 hover:text-white"
             >
-              <RotateCcw className="h-4 w-4" />
-              <span className="hidden lg:inline">10s</span>
+              <Lock className="h-5 w-5 stroke-[1.6]" />
+              <span className="text-[11px] font-medium">Lock</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => skipBy(10)}
-              aria-label="Forward 10 seconds"
-              title="Forward 10s (L / Right Arrow)"
-              className="flex h-9 items-center gap-1 rounded-full px-2.5 text-xs font-semibold text-white hover:bg-white/10"
-            >
-              <span className="hidden lg:inline">10s</span>
-              <RotateCw className="h-4 w-4" />
-            </button>
-
-            {isSeries && prevEpisode && onSwitchEpisode && (
-              <button
-                type="button"
-                onClick={() => onSwitchEpisode(prevEpisode)}
-                title={`Previous: S${prevEpisode.season}E${prevEpisode.number} ${prevEpisode.title ?? ""}`}
-                className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/15"
-              >
-                <SkipBack className="h-3.5 w-3.5" />
-                <span className="hidden lg:inline">Prev Ep</span>
-              </button>
-            )}
-
-            {isSeries && nextEpisode && onSwitchEpisode && (
-              <button
-                type="button"
-                onClick={() => onSwitchEpisode(nextEpisode)}
-                title={`Next: S${nextEpisode.season}E${nextEpisode.number} ${nextEpisode.title ?? ""}`}
-                className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#E50914] hover:border-[#E50914]"
-              >
-                <span className="hidden lg:inline">Next Ep</span>
-                <SkipForward className="h-3.5 w-3.5" />
-              </button>
-            )}
-
-            <div className="hidden items-center gap-2 pl-2 lg:flex">
-              <button
-                type="button"
-                onClick={toggleMute}
-                aria-label={muted ? "Unmute" : "Mute"}
-                className="rounded-full p-1.5 text-white hover:bg-white/10"
-              >
-                {muted || volume === 0 ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={muted ? 0 : volume}
-                onChange={(e) => {
-                  const nv = Number(e.target.value);
-                  setVolume(nv);
-                  if (videoRef.current) {
-                    videoRef.current.volume = nv;
-                    videoRef.current.muted = nv === 0;
-                    setMuted(nv === 0);
-                  }
-                }}
-                aria-label="Volume"
-                className="crimson-slider w-20"
-              />
-            </div>
-
-            <span className="stream-time font-mono-tech text-xs text-[#D4D4D8]">
-              {formatTime(currentTime)} <span className="text-[#71717A]">/ {formatTime(duration)}</span>
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {/* Quality Selector (shown for ABR variants, provider stream releases, and native height) */}
-            {(uniqueHeights.length > 0 || nativeHeight !== null || streams.length > 0 || (sessionSourceHeight ?? 0) > 0) && (
-              <div>
-                <button
-                  type="button"
-                  aria-label="Video Quality"
-                  onClick={() => {
-                    setQualityMenuOpen((p) => !p);
-                    setSpeedMenuOpen(false);
-                    setAudioMenuOpen(false);
-                  }}
-                  className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono-tech text-xs font-semibold transition-colors ${
-                    qualityMenuOpen
-                      ? "border-[#E50914] bg-[#E50914] text-white"
-                      : "border-white/15 bg-white/5 text-white hover:bg-white/15"
-                  }`}
-                >
-                  <Settings className="h-3.5 w-3.5" />
-                  <span>{qualityButtonLabel}</span>
-                </button>
-                {qualityMenuOpen && (
-                  <div className="stream-quality absolute z-40 w-72 max-w-[calc(100vw-24px)] overflow-y-auto rounded-2xl border border-white/15 bg-[#131317]/95 p-3 shadow-2xl backdrop-blur-2xl">
-                    <QualitySelectorList
-                      streams={streams}
-                      activeReleaseKey={activeReleaseKey}
-                      switchingStream={switchingStream}
-                      onSelectStream={
-                        onSelectStream
-                          ? (stream) => {
-                              setQualityMenuOpen(false);
-                              onSelectStream(stream, currentTimeRef.current);
-                            }
-                          : undefined
-                      }
-                      uniqueHeights={uniqueHeights}
-                      variantTracks={variantTracks}
-                      selectedHeight={selectedHeight}
-                      activeAbrHeight={activeVariantHeight}
-                      nativeHeight={nativeHeight}
-                      sessionSourceHeight={sessionSourceHeight}
-                      sessionQualityMode={sessionQualityMode}
-                      isHlsTranscode={session.mode === "hls_transcode"}
-                      onSelectAutoAbr={() => selectQuality(null)}
-                      onSelectAbrHeight={selectQuality}
-                      onSelectQualityMode={
-                        onSelectQualityMode
-                          ? (mode, ceilingHeight) => {
-                              setQualityMenuOpen(false);
-                              onSelectQualityMode(mode, ceilingHeight, currentTimeRef.current);
-                            }
-                          : undefined
-                      }
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Playback Speed */}
-            <div className="relative">
+            {isSeries && seasons.length > 0 && onSwitchEpisode ? (
               <button
                 type="button"
                 onClick={() => {
-                  setSpeedMenuOpen((p) => !p);
+                  setEpisodesOpen((p) => !p);
                   setQualityMenuOpen(false);
                   setAudioMenuOpen(false);
+                  setSpeedMenuOpen(false);
                 }}
-                className="flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 font-mono-tech text-xs font-semibold text-white hover:bg-white/15"
+                className="flex flex-col items-center gap-1 px-2 py-1 text-white/90 transition-transform active:scale-90 hover:text-white"
               >
-                <Gauge className="h-3.5 w-3.5" />
-                {playbackRate}x
+                <Layers className="h-5 w-5 stroke-[1.6]" />
+                <span className="text-[11px] font-medium">Episodes</span>
               </button>
-              {speedMenuOpen && (
-                <div className="absolute bottom-[calc(100%+2.5rem)] right-0 z-40 w-24 overflow-hidden rounded-xl border border-white/15 bg-[#131317] p-1 shadow-2xl">
-                  {SPEEDS.map((sp) => (
-                    <button
-                      key={sp}
-                      type="button"
-                      onClick={() => {
-                        setPlaybackRate(sp);
-                        if (videoRef.current) videoRef.current.playbackRate = sp;
-                        setSpeedMenuOpen(false);
-                      }}
-                      className={`block w-full rounded-lg px-3 py-1.5 text-left font-mono-tech text-xs ${
-                        playbackRate === sp ? "bg-[#E50914] text-white" : "text-[#D4D4D8] hover:bg-white/10"
-                      }`}
-                    >
-                      {sp}x
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  setExplicitVideoFitMode(
+                    videoFitMode === "auto" ? "fill" : videoFitMode === "fill" ? "fit" : "auto",
+                  )
+                }
+                className="flex flex-col items-center gap-1 px-2 py-1 text-white/90 transition-transform active:scale-90 hover:text-white"
+              >
+                <Scan className="h-5 w-5 stroke-[1.6]" />
+                <span className="text-[11px] font-medium">{videoFitLabel(videoFitMode)}</span>
+              </button>
+            )}
 
-            {/* Audio & Subtitles Button */}
             <button
               type="button"
               onClick={() => {
                 setAudioMenuOpen((p) => !p);
-                setSpeedMenuOpen(false);
                 setQualityMenuOpen(false);
+                setSpeedMenuOpen(false);
+                setEpisodesOpen(false);
               }}
-              aria-label="Audio & Subtitles"
-              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                audioMenuOpen
-                  ? "border-[#E50914] bg-[#E50914] text-white"
-                  : "border-white/15 bg-white/5 text-white hover:bg-white/15"
-              }`}
+              className="flex flex-col items-center gap-1 px-2 py-1 text-white/90 transition-transform active:scale-90 hover:text-white"
             >
-              <Subtitles className="h-4 w-4" />
-              <span className="hidden lg:inline">Audio &amp; Subs</span>
+              <Subtitles className="h-5 w-5 stroke-[1.6]" />
+              <span className="whitespace-nowrap text-[10px] font-medium sm:text-[11px]">Audio &amp; Subs</span>
             </button>
 
-            <button
-              type="button"
-              onClick={cycleVideoFitMode}
-              aria-label={`Screen Fit: ${videoFitLabel(videoFitMode)}`}
-              title={`Aspect Fit: ${videoFitLabel(videoFitMode)} (tap to switch Smart / Fill / Fit)`}
-              className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-mono-tech text-xs font-semibold transition-colors ${
-                videoFitMode === "fill" || videoTransformScale > 1.01
-                  ? "border-[#E50914]/70 bg-[#E50914]/20 text-white hover:bg-[#E50914]/30"
-                  : "border-white/15 bg-white/5 text-white hover:bg-white/15"
-              }`}
-            >
-              <Scan className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">{videoFitLabel(videoFitMode)}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              aria-label="Toggle Fullscreen"
-              className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-white/5 text-white hover:bg-white/15"
-            >
-              {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
-            </button>
+            {isSeries && nextEpisode && onSwitchEpisode ? (
+              <button
+                type="button"
+                onClick={() => {
+                  persistProgress(false);
+                  onSwitchEpisode(nextEpisode);
+                }}
+                className="flex flex-col items-center gap-1 px-2 py-1 text-white/90 transition-transform active:scale-90 hover:text-white"
+              >
+                <SkipForward className="h-5 w-5 stroke-[1.6]" />
+                <span className="text-[11px] font-medium">Next Ep.</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                className="flex flex-col items-center gap-1 px-2 py-1 text-white/90 transition-transform active:scale-90 hover:text-white"
+              >
+                {isFullscreen ? (
+                  <Minimize className="h-5 w-5 stroke-[1.6]" />
+                ) : (
+                  <Maximize className="h-5 w-5 stroke-[1.6]" />
+                )}
+                <span className="text-[11px] font-medium">
+                  {isFullscreen ? "Exit" : "Fullscreen"}
+                </span>
+              </button>
+            )}
           </div>
-        </div>
+        ) : (
+          /* Desktop Web: single minimal bottom bar matching approved mockup */
+          <div className="flex items-center justify-between gap-4 pt-0.5">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label={playing ? "Pause" : "Play"}
+                className="flex h-10 w-10 items-center justify-center rounded-full text-white transition-transform hover:scale-105 hover:bg-white/10 active:scale-95"
+              >
+                {playing ? (
+                  <Pause className="h-6 w-6 fill-white stroke-[1]" />
+                ) : (
+                  <Play className="h-6 w-6 fill-white stroke-[1] pl-0.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => skipBy(-10)}
+                aria-label="Rewind 10 seconds"
+                title="Rewind 10s (J / Left Arrow)"
+                className="relative flex h-9 w-9 items-center justify-center rounded-full text-white/90 hover:bg-white/10 hover:text-white"
+              >
+                <RotateCcw className="h-[26px] w-[26px] stroke-[1.5]" />
+                <span className="absolute mt-[1px] font-mono-tech text-[8px] font-bold leading-none">10</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => skipBy(10)}
+                aria-label="Forward 10 seconds"
+                title="Forward 10s (L / Right Arrow)"
+                className="relative flex h-9 w-9 items-center justify-center rounded-full text-white/90 hover:bg-white/10 hover:text-white"
+              >
+                <RotateCw className="h-[26px] w-[26px] stroke-[1.5]" />
+                <span className="absolute mt-[1px] font-mono-tech text-[8px] font-bold leading-none">10</span>
+              </button>
+
+              <div
+                onMouseEnter={() => setVolumeHover(true)}
+                onMouseLeave={() => setVolumeHover(false)}
+                className="flex items-center gap-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  aria-label={muted ? "Unmute" : "Mute"}
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-white/90 hover:bg-white/10 hover:text-white"
+                >
+                  {muted || volume === 0 ? (
+                    <VolumeX className="h-5 w-5 stroke-[1.7]" />
+                  ) : (
+                    <Volume2 className="h-5 w-5 stroke-[1.7]" />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  onChange={(e) => {
+                    const nv = Number(e.target.value);
+                    setVolume(nv);
+                    if (videoRef.current) {
+                      videoRef.current.volume = nv;
+                      videoRef.current.muted = nv === 0;
+                      setMuted(nv === 0);
+                    }
+                  }}
+                  aria-label="Volume"
+                  className={`crimson-slider transition-all duration-200 ${
+                    volumeHover ? "w-20 opacity-100" : "w-0 opacity-0 pointer-events-none"
+                  }`}
+                />
+              </div>
+            </div>
+
+            <div className="min-w-0 flex-1 truncate text-center">
+              <span className="font-display text-sm font-semibold text-white">{title}</span>
+              {subtitleLabel && (
+                <span className="ml-2 text-xs text-white/60">{subtitleLabel}</span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {isSeries && nextEpisode && onSwitchEpisode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    persistProgress(false);
+                    onSwitchEpisode(nextEpisode);
+                  }}
+                  aria-label="Next Episode"
+                  title={`Next: S${nextEpisode.season}E${nextEpisode.number} ${nextEpisode.title ?? ""}`}
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-white/90 hover:bg-white/10 hover:text-white"
+                >
+                  <SkipForward className="h-5 w-5 stroke-[1.7]" />
+                </button>
+              )}
+
+              {isSeries && seasons.length > 0 && onSwitchEpisode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEpisodesOpen((p) => !p);
+                    setQualityMenuOpen(false);
+                    setSpeedMenuOpen(false);
+                    setAudioMenuOpen(false);
+                  }}
+                  aria-label="Episodes"
+                  title="Episodes"
+                  className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
+                    episodesOpen ? "bg-white/15 text-white" : "text-white/90 hover:bg-white/10 hover:text-white"
+                  }`}
+                >
+                  <Layers className="h-5 w-5 stroke-[1.7]" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAudioMenuOpen((p) => !p);
+                  setSpeedMenuOpen(false);
+                  setQualityMenuOpen(false);
+                  setEpisodesOpen(false);
+                }}
+                aria-label="Audio & Subtitles"
+                title="Audio & Subtitles (C)"
+                className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
+                  audioMenuOpen ? "bg-white/15 text-white" : "text-white/90 hover:bg-white/10 hover:text-white"
+                }`}
+              >
+                <Subtitles className="h-5 w-5 stroke-[1.7]" />
+              </button>
+
+              {hasQualityOptions && (
+                <button
+                  type="button"
+                  aria-label={`Quality & Settings (${qualityButtonLabel})`}
+                  title={`Quality (${qualityButtonLabel})`}
+                  onClick={() => {
+                    setQualityMenuOpen((p) => !p);
+                    setSpeedMenuOpen(false);
+                    setAudioMenuOpen(false);
+                    setEpisodesOpen(false);
+                  }}
+                  className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
+                    qualityMenuOpen ? "bg-white/15 text-white" : "text-white/90 hover:bg-white/10 hover:text-white"
+                  }`}
+                >
+                  <Settings className="h-5 w-5 stroke-[1.7]" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                aria-label="Playback Speed"
+                title="Playback Speed"
+                onClick={() => {
+                  setSpeedMenuOpen((p) => !p);
+                  setQualityMenuOpen(false);
+                  setAudioMenuOpen(false);
+                  setEpisodesOpen(false);
+                }}
+                className={`flex h-9 items-center justify-center rounded-full px-2 font-mono-tech text-xs font-semibold transition-colors ${
+                  speedMenuOpen ? "bg-white/15 text-white" : "text-white/90 hover:bg-white/10 hover:text-white"
+                }`}
+              >
+                {playbackRate === 1 ? <Gauge className="h-5 w-5 stroke-[1.7]" /> : `${playbackRate}x`}
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                aria-label="Toggle Fullscreen"
+                title="Fullscreen (F)"
+                className="flex h-9 w-9 items-center justify-center rounded-full text-white/90 hover:bg-white/10 hover:text-white"
+              >
+                {isFullscreen ? (
+                  <Minimize className="h-5 w-5 stroke-[1.7]" />
+                ) : (
+                  <Maximize className="h-5 w-5 stroke-[1.7]" />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
@@ -26,11 +26,230 @@ use crate::thumbs::{ThumbJobSpec, register_thumb_source, start_progressive_thumb
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/play/prepare", post(prepare_play))
+        .route("/api/skip-segments", get(get_skip_segments))
         .route("/api/player/{sid}/status", get(player_status))
         .route("/api/player/{sid}/seek", post(seek_player))
         .route("/api/player/{sid}", delete(stop_player))
         .route("/api/player/{sid}/{gen_seg}/{file}", get(serve_hls_file_gen))
         .route("/api/player/{sid}/{file}", get(serve_hls_file))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkipSegmentDto {
+    pub kind: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub source: String,
+}
+
+#[derive(Deserialize)]
+struct SkipSegmentsQuery {
+    title: Option<String>,
+    subject_id: Option<String>,
+    imdb_id: Option<String>,
+    season: Option<usize>,
+    episode: Option<usize>,
+    is_movie: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SkipSegmentsResponse {
+    imdb_id: Option<String>,
+    segments: Vec<SkipSegmentDto>,
+}
+
+fn chapters_to_skip_segments(probe: Option<&crate::ffmpeg::ProbeInfo>) -> Vec<SkipSegmentDto> {
+    let Some(info) = probe else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ch in &info.chapters {
+        let lower = ch.title.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        let kind = if lower.contains("post-credit")
+            || lower.contains("post credit")
+            || lower.contains("after credit")
+        {
+            Some("post_credits")
+        } else if lower.contains("recap") || lower.contains("previously") {
+            Some("recap")
+        } else if lower.contains("intro")
+            || lower.contains("opening")
+            || lower == "op"
+            || lower.starts_with("op ")
+        {
+            Some("intro")
+        } else if lower.contains("outro")
+            || lower.contains("end credit")
+            || lower.contains("credits")
+            || lower.contains("ending")
+            || lower == "ed"
+            || lower.starts_with("ed ")
+        {
+            Some("outro")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            out.push(SkipSegmentDto {
+                kind: kind.to_string(),
+                start_secs: ch.start_secs,
+                end_secs: ch.end_secs,
+                source: "chapters".to_string(),
+            });
+        }
+    }
+    out
+}
+
+async fn resolve_imdb_id(
+    state: &AppState,
+    title: &str,
+    is_movie: bool,
+) -> Option<String> {
+    let clean = title.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let kind = if is_movie { "movie" } else { "series" };
+    let ck = format!(
+        "imdb_lookup:{kind}:{}",
+        crate::cache::md5_hex(&clean.to_ascii_lowercase())
+    );
+    if let Some(cached) = state.cache.get_json::<Option<String>>(&ck).await {
+        return cached;
+    }
+    let encoded: String = percent_encoding::utf8_percent_encode(
+        clean,
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let url = format!("https://v3-cinemeta.strem.io/catalog/{kind}/top/search={encoded}.json");
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_millis(2500),
+        state.http.get(&url).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let target_norm = clean.to_ascii_lowercase();
+    let metas = body.get("metas")?.as_array()?;
+    let picked = metas
+        .iter()
+        .find(|m| {
+            m.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(&target_norm))
+        })
+        .or_else(|| metas.first())?;
+    let id = picked
+        .get("imdb_id")
+        .or_else(|| picked.get("id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("tt") && s.len() >= 6)
+        .map(str::to_string);
+    let ttl = if id.is_some() { 604_800 } else { 86_400 };
+    state.cache.set_json(&ck, &id, ttl).await;
+    id
+}
+
+async fn get_skip_segments(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SkipSegmentsQuery>,
+) -> Json<SkipSegmentsResponse> {
+    let is_movie = q
+        .is_movie
+        .unwrap_or_else(|| q.season.unwrap_or(0) == 0 && q.episode.unwrap_or(0) == 0);
+    let season = q.season.unwrap_or(0);
+    let episode = q.episode.unwrap_or(0);
+
+    let imdb_id = if let Some(raw) = q
+        .imdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("tt"))
+    {
+        Some(raw.to_string())
+    } else if let Some(sub) = q
+        .subject_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("tt") && s.chars().skip(2).all(|c| c.is_ascii_digit()))
+    {
+        Some(sub.to_string())
+    } else if let Some(title) = q.title.as_deref() {
+        resolve_imdb_id(&state, title, is_movie).await
+    } else {
+        None
+    };
+
+    let Some(imdb_id) = imdb_id else {
+        return Json(SkipSegmentsResponse {
+            imdb_id: None,
+            segments: Vec::new(),
+        });
+    };
+
+    let ck = if is_movie {
+        format!("introdb:movie:{imdb_id}")
+    } else {
+        format!("introdb:tv:{imdb_id}:{season}:{episode}")
+    };
+    if let Some(cached) = state.cache.get_json::<SkipSegmentsResponse>(&ck).await {
+        return Json(cached);
+    }
+
+    let url = if is_movie {
+        format!("https://api.introdb.app/segments?imdb_id={imdb_id}&is_movie=true")
+    } else {
+        format!("https://api.introdb.app/segments?imdb_id={imdb_id}&season={season}&episode={episode}")
+    };
+
+    let mut segments = Vec::new();
+    let fetch = tokio::time::timeout(
+        std::time::Duration::from_millis(2500),
+        state.http.get(&url).send(),
+    )
+    .await;
+
+    if let Ok(Ok(resp)) = fetch
+        && resp.status().is_success()
+        && let Ok(json) = resp.json::<serde_json::Value>().await
+    {
+        for kind in ["recap", "intro", "outro", "post_credits"] {
+            let Some(seg) = json.get(kind).filter(|v| v.is_object()) else {
+                continue;
+            };
+            let start = seg.get("start_sec").and_then(|v| v.as_f64());
+            let end = seg.get("end_sec").and_then(|v| v.as_f64());
+            if let (Some(s), Some(e)) = (start, end)
+                && s.is_finite()
+                && e.is_finite()
+                && e > s + 3.0
+            {
+                segments.push(SkipSegmentDto {
+                    kind: kind.to_string(),
+                    start_secs: s,
+                    end_secs: e,
+                    source: "introdb".to_string(),
+                });
+            }
+        }
+    }
+
+    let result = SkipSegmentsResponse {
+        imdb_id: Some(imdb_id),
+        segments,
+    };
+    let ttl = if result.segments.is_empty() { 86_400 } else { 604_800 };
+    state.cache.set_json(&ck, &result, ttl).await;
+    Json(result)
 }
 
 #[derive(Deserialize)]
@@ -79,6 +298,7 @@ pub struct PreparePlayResponse {
     pub quality_mode: &'static str,
     pub audio_tracks: Vec<AudioTrackDto>,
     pub embedded_subtitles: Vec<SubtitleOptionDto>,
+    pub skip_segments: Vec<SkipSegmentDto>,
     pub thumb_job_id: Option<String>,
     pub thumbnails_vtt_url: Option<String>,
     pub source_label: String,
@@ -981,6 +1201,7 @@ async fn prepare_from_target(
             is_local_file,
         )
         .await;
+        let skip_segments = chapters_to_skip_segments(probe.as_ref());
 
         let jid = make_relay_key(&format!("thumb::{source_url}"));
         register_thumb_source(
@@ -1024,6 +1245,7 @@ async fn prepare_from_target(
             quality_mode: sess.quality_mode,
             audio_tracks,
             embedded_subtitles,
+            skip_segments,
             thumb_job_id,
             thumbnails_vtt_url,
             source_label: target.source_label,
@@ -1133,6 +1355,7 @@ async fn prepare_from_target(
             })
             .unwrap_or_default(),
         embedded_subtitles: Vec::new(),
+        skip_segments: chapters_to_skip_segments(probe.as_ref()),
         thumb_job_id,
         thumbnails_vtt_url,
         source_label: target.source_label,
@@ -1553,5 +1776,45 @@ mod tests {
         ];
         sources.sort_by_key(source_rank);
         assert_eq!(sources.map(|s| s.quality), ["720p", "1080p", "480p", "4K UHD", "720p"]);
+    }
+
+    #[test]
+    fn chapters_map_to_skip_segments() {
+        let probe = crate::ffmpeg::ProbeInfo {
+            chapters: vec![
+                crate::ffmpeg::ProbeChapter {
+                    title: "Previously On".into(),
+                    start_secs: 0.0,
+                    end_secs: 45.0,
+                },
+                crate::ffmpeg::ProbeChapter {
+                    title: "Opening Credits".into(),
+                    start_secs: 120.0,
+                    end_secs: 210.0,
+                },
+                crate::ffmpeg::ProbeChapter {
+                    title: "Act One".into(),
+                    start_secs: 210.0,
+                    end_secs: 1800.0,
+                },
+                crate::ffmpeg::ProbeChapter {
+                    title: "End Credits".into(),
+                    start_secs: 2400.0,
+                    end_secs: 2520.0,
+                },
+                crate::ffmpeg::ProbeChapter {
+                    title: "Post-Credits Scene".into(),
+                    start_secs: 2520.0,
+                    end_secs: 2600.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let segs = chapters_to_skip_segments(Some(&probe));
+        assert_eq!(
+            segs.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>(),
+            vec!["recap", "intro", "outro", "post_credits"]
+        );
+        assert!(segs.iter().all(|s| s.source == "chapters"));
     }
 }

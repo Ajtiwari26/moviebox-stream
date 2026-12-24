@@ -7,6 +7,7 @@ import {
   type ThumbnailCue,
 } from "../../utils/vttParser";
 import { formatTime } from "../../utils/format";
+import type { SkipSegment } from "./skipSegments";
 
 interface SeekbarWithPreviewProps {
   currentTime: number;
@@ -14,6 +15,7 @@ interface SeekbarWithPreviewProps {
   bufferedPct: number;
   thumbnails: ThumbnailCue[];
   thumbJobId?: string | null;
+  skipSegments?: SkipSegment[];
   onSeek: (seconds: number) => void;
 }
 
@@ -59,6 +61,7 @@ export function SeekbarWithPreview({
   bufferedPct,
   thumbnails,
   thumbJobId,
+  skipSegments = [],
   onSeek,
 }: SeekbarWithPreviewProps) {
   const barRef = useRef<HTMLDivElement>(null);
@@ -78,6 +81,19 @@ export function SeekbarWithPreview({
   const safeDuration = Math.max(duration, 0.01);
   const displayTime = dragging && hoverTime !== null ? hoverTime : currentTime;
   const progressPct = Math.min(100, Math.max(0, (displayTime / safeDuration) * 100));
+  const markers = useMemo(
+    () =>
+      duration > 0
+        ? skipSegments
+            .filter((s) => (s.kind === "intro" || s.kind === "recap") && s.end_secs > s.start_secs)
+            .map((s) => ({
+              key: `${s.kind}-${Math.round(s.start_secs)}`,
+              left: Math.max(0, Math.min(100, (s.start_secs / safeDuration) * 100)),
+              width: Math.max(0.4, Math.min(100, ((s.end_secs - s.start_secs) / safeDuration) * 100)),
+            }))
+        : [],
+    [duration, safeDuration, skipSegments],
+  );
 
   useEffect(() => {
     for (const objectUrl of frameCacheRef.current.values()) {
@@ -284,7 +300,7 @@ export function SeekbarWithPreview({
   const showPreviewBox = Boolean(thumb || nearestThumb || thumbJobId);
 
   return (
-    <div className="relative mb-3 select-none">
+    <div className="relative min-w-0 flex-1 select-none">
       {hoverTime !== null && hoverX !== null && (
         <div
           style={{ left: previewLeftStyle }}
@@ -385,7 +401,7 @@ export function SeekbarWithPreview({
         onLostPointerCapture={resetPointerState}
         className="group/bar relative flex touch-none h-6 cursor-pointer items-center"
       >
-        <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/25 transition-all group-hover/bar:h-2">
+        <div className="relative h-[3px] w-full overflow-hidden rounded-full bg-white/25 transition-all group-hover/bar:h-[5px]">
           <div
             className="absolute inset-y-0 left-0 bg-white/35"
             style={{ width: `${Math.min(100, Math.max(0, bufferedPct))}%` }}
@@ -396,6 +412,13 @@ export function SeekbarWithPreview({
               style={{ width: `${hoverX}%` }}
             />
           )}
+          {markers.map((m) => (
+            <div
+              key={m.key}
+              className="pointer-events-none absolute inset-y-0 bg-amber-300/75"
+              style={{ left: `${m.left}%`, width: `${m.width}%` }}
+            />
+          ))}
           <div
             className="absolute inset-y-0 left-0 bg-[#E50914]"
             style={{ width: `${progressPct}%` }}
@@ -404,7 +427,7 @@ export function SeekbarWithPreview({
 
         <div
           style={{ left: `${progressPct}%` }}
-          className="absolute h-4 w-4 -translate-x-1/2 scale-75 rounded-full bg-[#E50914] shadow-md shadow-black/80 ring-2 ring-white transition-transform group-hover/bar:scale-100"
+          className="absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-[#E50914] shadow-md shadow-black/80 transition-transform group-hover/bar:scale-125"
         />
       </div>
     </div>

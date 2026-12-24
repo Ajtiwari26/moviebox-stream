@@ -12,7 +12,7 @@ import {
 import { useNavigate, useParams } from "react-router-dom";
 import { api, apiUrl } from "../api/client";
 import type { StreamOption, SubtitleOption, TitleDetailsResponse } from "../types/api";
-import { formatTime, providerLabel } from "../utils/format";
+import { formatBytes, formatTime, providerLabel } from "../utils/format";
 
 export function DetailsPage({ viewer }: { viewer: boolean }) {
   const { provider = "moviebox", id = "" } = useParams();
@@ -31,6 +31,7 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
   const [loadingStreams, setLoadingStreams] = useState(false);
   const [streamsError, setStreamsError] = useState<string | null>(null);
   const [downloadToast, setDownloadToast] = useState<string | null>(null);
+  const [downloadPickerOpen, setDownloadPickerOpen] = useState(false);
   const [favoriteError, setFavoriteError] = useState<string | null>(null);
   const [togglingFavorite, setTogglingFavorite] = useState(false);
   const streamReqSeqRef = useRef(0);
@@ -422,18 +423,60 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
         </div>
 
         {streamsError && <p className="mt-4 text-sm text-amber-200">{streamsError}</p>}
-        {!viewer && !loadingStreams && streams.some(s => !s.is_preview_sample) && (
-          <button
-            type="button"
-            onClick={() => {
-              const file = streams.filter(s => !s.is_preview_sample)
-                .sort((a, b) => (a.size_bytes ?? Infinity) - (b.size_bytes ?? Infinity))[0];
-              if (file) void handleQueueDownload(file);
-            }}
-            className="mt-4 flex items-center gap-2 rounded-lg border border-white/15 px-4 py-2 text-sm hover:bg-white/10"
-          >
-            <Download className="h-4 w-4" /> Download {isSeries ? `S${selectedSeason} E${selectedEpisode}` : "movie"}
-          </button>
+        {!viewer && !loadingStreams && streams.some((s) => !s.is_preview_sample) && (
+          <div className="relative mt-4 inline-block">
+            <button
+              type="button"
+              onClick={() => setDownloadPickerOpen((open) => !open)}
+              className="flex items-center gap-2 rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-white/12"
+            >
+              <Download className="h-4 w-4" />
+              Download {isSeries ? `S${selectedSeason} E${selectedEpisode}` : "movie"}
+            </button>
+            {downloadPickerOpen && (
+              <div className="absolute left-0 top-[calc(100%+0.5rem)] z-30 w-80 max-w-[calc(100vw-2.5rem)] rounded-2xl border border-white/15 bg-[#121216]/95 p-2 shadow-2xl backdrop-blur-2xl">
+                <p className="px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white/50">
+                  Choose download quality
+                </p>
+                <div className="max-h-64 space-y-0.5 overflow-y-auto">
+                  {streams
+                    .filter((s) => !s.is_preview_sample)
+                    .map((stream) => {
+                      const meta = [
+                        stream.codec,
+                        formatBytes(stream.size_bytes),
+                        stream.language,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
+                      return (
+                        <button
+                          key={stream.release_key}
+                          type="button"
+                          onClick={() => {
+                            setDownloadPickerOpen(false);
+                            void handleQueueDownload(stream);
+                          }}
+                          className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-xs text-white/85 transition-colors hover:bg-white/10 hover:text-white"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="font-mono-tech text-xs font-semibold text-white">
+                              {stream.quality}
+                            </span>
+                            {meta && (
+                              <p className="mt-0.5 truncate font-mono-tech text-[10px] text-white/50">
+                                {meta}
+                              </p>
+                            )}
+                          </div>
+                          <Download className="h-3.5 w-3.5 shrink-0 text-white/60" />
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         {/* Seasons & Episodes Picker */}

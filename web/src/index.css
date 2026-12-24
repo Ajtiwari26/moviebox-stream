@@ -55,8 +55,8 @@ body:has(.stream-player) { overflow: hidden; overscroll-behavior: none; }
 .stream-bottom { padding-bottom: var(--bottom); }
 .stream-quality {
   right: var(--right);
-  bottom: calc(100% - 1.5rem);
-  max-height: calc(100dvh - 10rem - var(--bottom) - env(safe-area-inset-top));
+  bottom: calc(4.75rem + var(--bottom));
+  max-height: calc(100dvh - 7rem - var(--bottom) - env(safe-area-inset-top));
 }
 .stream-next {
   right: var(--right);
@@ -66,22 +66,11 @@ body:has(.stream-player) { overflow: hidden; overscroll-behavior: none; }
 }
 .stream-audio {
   right: var(--right);
-  bottom: calc(4rem + var(--bottom));
+  bottom: calc(4.5rem + var(--bottom));
   width: min(700px, calc(100% - var(--left) - var(--right)));
 }
-@media (max-width: 1023px) {
-  .stream-actions > div { gap: 4px; }
-  .stream-actions > div > button, .stream-actions > div > div > button { padding-inline: 8px; min-height: 38px; min-width: 38px; justify-content: center; }
-  .stream-actions .stream-time { font-size: 11px; }
-}
-@media (max-width: 680px) {
-  .stream-actions > div { width: 100%; justify-content: space-between; }
-  .stream-actions .stream-time { margin-left: auto; }
-  .stream-next { bottom: calc(8rem + var(--bottom)); max-height: calc(100dvh - 9rem - var(--bottom)); }
-  .stream-quality { bottom: calc(100% + 0.5rem); }
-  .stream-bottom { padding-top: 12px; }
-}
-@media (max-width: 359px) {
-  .stream-actions > div > button, .stream-actions > div > div > button { padding-inline: 5px; min-width: 32px; }
-  .stream-actions .stream-time { font-size: 10px; }
+@media (max-width: 767px), (max-height: 520px) and (max-width: 1023px) {
+  .stream-next { bottom: calc(6.75rem + var(--bottom)); max-height: calc(100dvh - 8rem - var(--bottom)); }
+  .stream-audio { bottom: calc(4.75rem + var(--bottom)); }
+  .stream-bottom { padding-top: 20px; }
 }

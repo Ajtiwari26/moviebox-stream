@@ -13,6 +13,7 @@ interface SubtitleOverlayProps {
   controlsVisible?: boolean;
   bottomClearancePx?: number;
   onAssFallback?: () => void;
+  onCuesLoaded?: (cues: VttCue[]) => void;
 }
 
 function findActiveCues(
@@ -56,6 +57,7 @@ export function SubtitleOverlay({
   controlsVisible = false,
   bottomClearancePx,
   onAssFallback,
+  onCuesLoaded,
 }: SubtitleOverlayProps) {
   const [cues, setCues] = useState<VttCue[]>([]);
   const [assFailedUrl, setAssFailedUrl] = useState<string | null>(null);
@@ -63,10 +65,12 @@ export function SubtitleOverlay({
   const jassubRef = useRef<JASSUB | null>(null);
   const vttSeqRef = useRef(0);
   const onAssFallbackRef = useRef(onAssFallback);
+  const onCuesLoadedRef = useRef(onCuesLoaded);
   const syncOffsetRef = useRef(styles.syncOffsetSecs);
   const startOffsetRef = useRef(startOffsetSecs);
 
   onAssFallbackRef.current = onAssFallback;
+  onCuesLoadedRef.current = onCuesLoaded;
   syncOffsetRef.current = styles.syncOffsetSecs;
   startOffsetRef.current = startOffsetSecs;
 
@@ -82,6 +86,10 @@ export function SubtitleOverlay({
   const isSessionRelative = Boolean(
     activeSubtitle && !isAssMode && vttUrl.startsWith("/api/player/"),
   );
+
+  useEffect(() => {
+    onCuesLoadedRef.current?.(cues);
+  }, [cues]);
 
   // Reset ASS failure state whenever the selected subtitle changes
   useEffect(() => {
