@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { API_BASE, api, apiUrl, subscribeThumbJobEvents } from "../../api/client";
 import { useSubtitleStyles } from "../../hooks/useSubtitleStyles";
+import { markPrefsDirtyAndSync } from "../../services/syncClient";
 import type {
   AudioDubOption,
   Episode,
@@ -1215,6 +1216,7 @@ export function NetflixPlayer({
       } catch {
         // ignore storage errors
       }
+      markPrefsDirtyAndSync();
       flashBadge(
         mode === "auto"
           ? "Smart Fit"
@@ -1340,8 +1342,16 @@ export function NetflixPlayer({
   const toggleFullscreen = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
+    const orientation = (typeof screen !== "undefined" ? screen.orientation : undefined) as
+      | (ScreenOrientation & { lock?: (o: string) => Promise<void>; unlock?: () => void })
+      | undefined;
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => undefined);
+      try {
+        orientation?.unlock?.();
+      } catch {
+        // ignore unsupported orientation unlock
+      }
     } else {
       const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
       const nativeFullscreen = () => {
@@ -1349,7 +1359,16 @@ export function NetflixPlayer({
         else flashBadge("Fullscreen is unavailable in this browser");
       };
       if (el.requestFullscreen && document.fullscreenEnabled) {
-        void el.requestFullscreen().catch(nativeFullscreen);
+        const isMobile =
+          window.innerWidth < 768 || (window.innerHeight <= 520 && window.innerWidth < 1024);
+        void el
+          .requestFullscreen()
+          .then(() => {
+            if (isMobile) {
+              orientation?.lock?.("landscape")?.catch(() => undefined);
+            }
+          })
+          .catch(nativeFullscreen);
       } else nativeFullscreen();
     }
   }, [flashBadge]);
@@ -2306,12 +2325,27 @@ export function NetflixPlayer({
           </div>
         )}
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1">
           {session.is_preview_sample && (
             <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 font-mono-tech text-[11px] font-medium text-amber-200 backdrop-blur-sm">
               <AlertTriangle className="h-3 w-3" />
               Sample
             </span>
+          )}
+          {isCompact && (
+            <button
+              type="button"
+              aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              onClick={toggleFullscreen}
+              className="flex h-10 w-10 items-center justify-center rounded-full text-white/95 drop-shadow transition-transform active:scale-90 hover:bg-white/10"
+            >
+              {isFullscreen ? (
+                <Minimize className="h-5 w-5 stroke-[1.8]" />
+              ) : (
+                <Maximize className="h-5 w-5 stroke-[1.8]" />
+              )}
+            </button>
           )}
           {isCompact && hasQualityOptions && (
             <button
