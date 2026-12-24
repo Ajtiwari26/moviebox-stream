@@ -1202,17 +1202,15 @@ async fn prepare_from_target(
         if saved
             && let Ok(rev) =
                 crate::routes::history::record_history_mutation(library, Some(history_key_str), Vec::new())
+            && let Some(uid) = library.user_id.clone()
+            && state.firestore.is_some()
         {
-            if let Some(uid) = library.user_id.clone()
-                && state.firestore.is_some()
-            {
-                let app_bg = Arc::clone(state);
-                let lib_bg = state.accounts.library_for(&uid).await;
-                if let Some(lib_arc) = lib_bg {
-                    tokio::spawn(async move {
-                        crate::routes::history::persist_history_cloud(&app_bg, &lib_arc, rev).await;
-                    });
-                }
+            let app_bg = Arc::clone(state);
+            let lib_bg = state.accounts.library_for(&uid).await;
+            if let Some(lib_arc) = lib_bg {
+                tokio::spawn(async move {
+                    crate::routes::history::persist_history_cloud(&app_bg, &lib_arc, rev).await;
+                });
             }
         }
     }

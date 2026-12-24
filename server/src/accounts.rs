@@ -872,143 +872,134 @@ impl Accounts {
 
         if user.history_revision != local_h
             && let Ok(local_doc) = lib.export_history_doc()
+            && let Ok(opt) = fs.get_json::<HistoryDoc>(&format!("users/{uid}/sync/history")).await
         {
-            match fs.get_json::<HistoryDoc>(&format!("users/{uid}/sync/history")).await {
-                Ok(Some(remote)) => {
-                    let (merged, tomb, changed_vs_remote) = merge_history(
-                        &remote.items,
-                        &remote.deleted,
-                        &local_doc.items,
-                        &tombstones_to_vec(&local_doc.deleted),
-                        now,
-                    );
-                    let rev = if changed_vs_remote {
-                        now.max(remote.revision + 1).max(local_doc.revision + 1)
-                    } else {
-                        remote.revision.max(local_doc.revision)
-                    };
-                    let doc = HistoryDoc {
-                        items: merged,
-                        deleted: tomb,
-                        revision: rev,
-                    };
-                    let _ = lib.apply_history_doc(doc.clone());
-                    if changed_vs_remote
-                        && fs.set_json(&format!("users/{uid}/sync/history"), &doc).await.is_ok()
-                    {
-                        bumped_h = Some(rev);
-                    }
+            if let Some(remote) = opt {
+                let (merged, tomb, changed_vs_remote) = merge_history(
+                    &remote.items,
+                    &remote.deleted,
+                    &local_doc.items,
+                    &tombstones_to_vec(&local_doc.deleted),
+                    now,
+                );
+                let rev = if changed_vs_remote {
+                    now.max(remote.revision + 1).max(local_doc.revision + 1)
+                } else {
+                    remote.revision.max(local_doc.revision)
+                };
+                let doc = HistoryDoc {
+                    items: merged,
+                    deleted: tomb,
+                    revision: rev,
+                };
+                let _ = lib.apply_history_doc(doc.clone());
+                if changed_vs_remote
+                    && fs.set_json(&format!("users/{uid}/sync/history"), &doc).await.is_ok()
+                {
+                    bumped_h = Some(rev);
                 }
-                Ok(None) if local_doc.revision > 0 && !local_doc.items.is_empty() => {
-                    if fs.set_json(&format!("users/{uid}/sync/history"), &local_doc).await.is_ok() {
-                        bumped_h = Some(local_doc.revision);
-                    }
-                }
-                _ => {}
+            } else if local_doc.revision > 0
+                && !local_doc.items.is_empty()
+                && fs.set_json(&format!("users/{uid}/sync/history"), &local_doc).await.is_ok()
+            {
+                bumped_h = Some(local_doc.revision);
             }
         }
         if user.likes_revision != local_l
             && let Ok(local_doc) = lib.export_likes_doc()
+            && let Ok(opt) = fs.get_json::<LikesDoc>(&format!("users/{uid}/sync/likes")).await
         {
-            match fs.get_json::<LikesDoc>(&format!("users/{uid}/sync/likes")).await {
-                Ok(Some(remote)) => {
-                    let (merged, tomb, changed_vs_remote) = merge_likes(
-                        &remote.items,
-                        &remote.deleted,
-                        &local_doc.items,
-                        &tombstones_to_vec(&local_doc.deleted),
-                        now,
-                    );
-                    let rev = if changed_vs_remote {
-                        now.max(remote.revision + 1).max(local_doc.revision + 1)
-                    } else {
-                        remote.revision.max(local_doc.revision)
-                    };
-                    let doc = LikesDoc {
-                        items: merged,
-                        deleted: tomb,
-                        revision: rev,
-                    };
-                    let _ = lib.apply_likes_doc(doc.clone());
-                    if changed_vs_remote
-                        && fs.set_json(&format!("users/{uid}/sync/likes"), &doc).await.is_ok()
-                    {
-                        bumped_l = Some(rev);
-                    }
+            if let Some(remote) = opt {
+                let (merged, tomb, changed_vs_remote) = merge_likes(
+                    &remote.items,
+                    &remote.deleted,
+                    &local_doc.items,
+                    &tombstones_to_vec(&local_doc.deleted),
+                    now,
+                );
+                let rev = if changed_vs_remote {
+                    now.max(remote.revision + 1).max(local_doc.revision + 1)
+                } else {
+                    remote.revision.max(local_doc.revision)
+                };
+                let doc = LikesDoc {
+                    items: merged,
+                    deleted: tomb,
+                    revision: rev,
+                };
+                let _ = lib.apply_likes_doc(doc.clone());
+                if changed_vs_remote
+                    && fs.set_json(&format!("users/{uid}/sync/likes"), &doc).await.is_ok()
+                {
+                    bumped_l = Some(rev);
                 }
-                Ok(None) if local_doc.revision > 0 && !local_doc.items.is_empty() => {
-                    if fs.set_json(&format!("users/{uid}/sync/likes"), &local_doc).await.is_ok() {
-                        bumped_l = Some(local_doc.revision);
-                    }
-                }
-                _ => {}
+            } else if local_doc.revision > 0
+                && !local_doc.items.is_empty()
+                && fs.set_json(&format!("users/{uid}/sync/likes"), &local_doc).await.is_ok()
+            {
+                bumped_l = Some(local_doc.revision);
             }
         }
         if user.lists_revision != local_li
             && let Ok(local_doc) = lib.export_lists_doc()
+            && let Ok(opt) = fs.get_json::<ListsDoc>(&format!("users/{uid}/sync/lists")).await
         {
-            match fs.get_json::<ListsDoc>(&format!("users/{uid}/sync/lists")).await {
-                Ok(Some(remote)) => {
-                    let (merged, tomb, changed_vs_remote) = merge_lists(
-                        &remote.lists,
-                        &remote.deleted,
-                        &local_doc.lists,
-                        &tombstones_to_vec(&local_doc.deleted),
-                        now,
-                    );
-                    let rev = if changed_vs_remote {
-                        now.max(remote.revision + 1).max(local_doc.revision + 1)
-                    } else {
-                        remote.revision.max(local_doc.revision)
-                    };
-                    let doc = ListsDoc {
-                        lists: merged,
-                        deleted: tomb,
-                        revision: rev,
-                    };
-                    let _ = lib.apply_lists_doc(doc.clone());
-                    if changed_vs_remote
-                        && fs.set_json(&format!("users/{uid}/sync/lists"), &doc).await.is_ok()
-                    {
-                        bumped_li = Some(rev);
-                    }
+            if let Some(remote) = opt {
+                let (merged, tomb, changed_vs_remote) = merge_lists(
+                    &remote.lists,
+                    &remote.deleted,
+                    &local_doc.lists,
+                    &tombstones_to_vec(&local_doc.deleted),
+                    now,
+                );
+                let rev = if changed_vs_remote {
+                    now.max(remote.revision + 1).max(local_doc.revision + 1)
+                } else {
+                    remote.revision.max(local_doc.revision)
+                };
+                let doc = ListsDoc {
+                    lists: merged,
+                    deleted: tomb,
+                    revision: rev,
+                };
+                let _ = lib.apply_lists_doc(doc.clone());
+                if changed_vs_remote
+                    && fs.set_json(&format!("users/{uid}/sync/lists"), &doc).await.is_ok()
+                {
+                    bumped_li = Some(rev);
                 }
-                Ok(None) if local_doc.revision > 0 && !local_doc.lists.is_empty() => {
-                    if fs.set_json(&format!("users/{uid}/sync/lists"), &local_doc).await.is_ok() {
-                        bumped_li = Some(local_doc.revision);
-                    }
-                }
-                _ => {}
+            } else if local_doc.revision > 0
+                && !local_doc.lists.is_empty()
+                && fs.set_json(&format!("users/{uid}/sync/lists"), &local_doc).await.is_ok()
+            {
+                bumped_li = Some(local_doc.revision);
             }
         }
         if user.prefs_revision != local_p
             && let Ok(local_doc) = lib.export_prefs_doc()
+            && let Ok(opt) = fs.get_json::<PrefsDoc>(&format!("users/{uid}/sync/prefs")).await
         {
-            match fs.get_json::<PrefsDoc>(&format!("users/{uid}/sync/prefs")).await {
-                Ok(Some(remote)) => {
-                    let (merged, changed_vs_remote) = merge_prefs(&remote.prefs, &local_doc.prefs);
-                    let rev = if changed_vs_remote {
-                        now.max(remote.revision + 1).max(local_doc.revision + 1)
-                    } else {
-                        remote.revision.max(local_doc.revision)
-                    };
-                    let doc = PrefsDoc {
-                        prefs: merged,
-                        revision: rev,
-                    };
-                    let _ = lib.apply_prefs_doc(doc.clone());
-                    if changed_vs_remote
-                        && fs.set_json(&format!("users/{uid}/sync/prefs"), &doc).await.is_ok()
-                    {
-                        bumped_p = Some(rev);
-                    }
+            if let Some(remote) = opt {
+                let (merged, changed_vs_remote) = merge_prefs(&remote.prefs, &local_doc.prefs);
+                let rev = if changed_vs_remote {
+                    now.max(remote.revision + 1).max(local_doc.revision + 1)
+                } else {
+                    remote.revision.max(local_doc.revision)
+                };
+                let doc = PrefsDoc {
+                    prefs: merged,
+                    revision: rev,
+                };
+                let _ = lib.apply_prefs_doc(doc.clone());
+                if changed_vs_remote
+                    && fs.set_json(&format!("users/{uid}/sync/prefs"), &doc).await.is_ok()
+                {
+                    bumped_p = Some(rev);
                 }
-                Ok(None) if local_doc.revision > 0 => {
-                    if fs.set_json(&format!("users/{uid}/sync/prefs"), &local_doc).await.is_ok() {
-                        bumped_p = Some(local_doc.revision);
-                    }
-                }
-                _ => {}
+            } else if local_doc.revision > 0
+                && fs.set_json(&format!("users/{uid}/sync/prefs"), &local_doc).await.is_ok()
+            {
+                bumped_p = Some(local_doc.revision);
             }
         }
 
