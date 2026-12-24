@@ -80,6 +80,7 @@ export interface ResumeHint {
   progress_seconds: number;
   duration_seconds: number | null;
   progress_pct: number | null;
+  completed?: boolean;
 }
 
 export interface TitleDetailsResponse {

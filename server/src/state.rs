@@ -596,14 +596,16 @@ impl Library {
     ) -> Self {
         let mut history = if paths.history_path.exists()
             && let Ok(content) = std::fs::read_to_string(&paths.history_path)
-            && let Ok(mut parsed) = serde_json::from_str::<HistoryManager>(&content)
+            && let Ok(parsed) = serde_json::from_str::<HistoryManager>(&content)
         {
-            parsed.reconcile_pending_playback_states();
             parsed
         } else {
             HistoryManager::default()
         };
         history.set_storage_path(paths.history_path.clone());
+        if paths.history_path.exists() {
+            history.reconcile_pending_playback_states();
+        }
 
         let mut favorites = FavoritesManager::load_from_path(&paths.favorites_path);
         favorites.set_storage_path(paths.favorites_path.clone());
@@ -752,9 +754,48 @@ impl Library {
             .sync
             .lock()
             .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
-        hist.recent = doc.items.iter().map(|i| i.to_watch_item()).collect();
-        sync.history_updated_at = doc
-            .items
+        let mut by_show: HashMap<String, crate::sync_store::SyncedHistoryItem> = HashMap::new();
+        for mut item in doc.items {
+            if item.updated_at_ms == 0 && item.timestamp > 0 {
+                item.updated_at_ms = (item.timestamp as i64).saturating_mul(1000);
+            }
+            let sk = item.show_key();
+            match by_show.get(&sk) {
+                None => {
+                    by_show.insert(sk, item);
+                }
+                Some(prev) => {
+                    let same_ep = prev.season == item.season && prev.episode == item.episode;
+                    if item.updated_at_ms > prev.updated_at_ms
+                        || (item.updated_at_ms == prev.updated_at_ms
+                            && (item.season, item.episode, item.progress_seconds, item.completed)
+                                > (prev.season, prev.episode, prev.progress_seconds, prev.completed))
+                    {
+                        if same_ep {
+                            if item.duration_seconds.is_none() {
+                                item.duration_seconds = prev.duration_seconds;
+                            }
+                            if item.stream_filename.is_none() {
+                                item.stream_filename = prev.stream_filename.clone();
+                            }
+                        }
+                        if item.cover_url.is_none() {
+                            item.cover_url = prev.cover_url.clone();
+                        }
+                        if crate::sync_store::is_likely_filename(&item.title)
+                            && !crate::sync_store::is_likely_filename(&prev.title)
+                        {
+                            item.title = prev.title.clone();
+                        }
+                        by_show.insert(sk, item);
+                    }
+                }
+            }
+        }
+        let mut items: Vec<_> = by_show.into_values().collect();
+        items.sort_by_key(|i| std::cmp::Reverse(i.updated_at_ms));
+        hist.recent = items.iter().map(|i| i.to_watch_item()).collect();
+        sync.history_updated_at = items
             .iter()
             .map(|i| (i.key(), i.updated_at_ms))
             .collect();

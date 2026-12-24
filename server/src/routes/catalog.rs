@@ -524,6 +524,8 @@ pub struct ResumeHint {
     pub progress_seconds: u64,
     pub duration_seconds: Option<u64>,
     pub progress_pct: Option<f32>,
+    #[serde(default)]
+    pub completed: bool,
 }
 
 async fn title_details(
@@ -565,13 +567,15 @@ async fn title_details(
     let resume = library.history.lock().ok().and_then(|h| {
         h.recent
             .iter()
-            .find(|item| item.identity().matches(&ident))
+            .filter(|item| item.identity().matches(&ident))
+            .max_by_key(|item| item.timestamp)
             .map(|item| ResumeHint {
                 season: item.season,
                 episode: item.episode,
                 progress_seconds: item.progress_seconds,
                 duration_seconds: item.duration_seconds,
                 progress_pct: item.progress_percentage(),
+                completed: item.completed,
             })
     });
 

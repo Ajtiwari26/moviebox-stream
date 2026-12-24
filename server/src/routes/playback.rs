@@ -1124,41 +1124,96 @@ async fn prepare_from_target(
     if let Some((provider, subject_id, title)) = seed_meta
         && !subject_id.is_empty()
     {
-        let inferred_is_series = req.is_series.unwrap_or(false)
-            || req.season.unwrap_or(0) > 0
-            || req.episode.unwrap_or(0) > 0;
-        let mut item = WatchHistoryItem {
-            provider,
-            subject_id,
-            title,
-            cover_url: req.cover_url.clone(),
-            stype: if inferred_is_series { 2 } else { 1 },
-            release_year: req.release_year.clone().unwrap_or_default(),
-            season: req.season.unwrap_or(0),
-            episode: req.episode.unwrap_or(0),
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            duration_seconds: duration_secs.map(|d| d.round() as u64),
-            progress_seconds: start_secs.round() as u64,
-            completed: false,
-            stream_filename: stream_filename.clone(),
-        };
-        if let Ok(mut hist) = library.history.lock() {
-            if item.duration_seconds.is_none()
-                && let Some(prev) = hist.get_item(
-                    &item.provider,
-                    &item.subject_id,
-                    item.season,
-                    item.episode,
-                    Some(&item.title),
-                )
-            {
-                item.duration_seconds = prev.duration_seconds;
-            }
+        let season = req.season.unwrap_or(0);
+        let episode = req.episode.unwrap_or(0);
+        let history_key_str = crate::sync_store::history_key(&provider, &subject_id, season, episode);
+        let saved = if let Ok(mut hist) = library.history.lock() {
+            let prov_norm = provider.trim().to_ascii_lowercase();
+            let prev_show = hist.recent.iter().find(|i| {
+                i.provider.trim().eq_ignore_ascii_case(&prov_norm) && i.subject_id == subject_id
+            });
+            let same_ep = prev_show.is_some_and(|p| p.season == season && p.episode == episode);
+            let inferred_is_series = req.is_series.unwrap_or(false)
+                || season > 0
+                || episode > 0
+                || prev_show.is_some_and(|p| p.stype == 2);
+            let req_title_clean = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let resolved_title = match (req_title_clean, prev_show) {
+                (Some(rt), Some(prev))
+                    if crate::sync_store::is_likely_filename(rt)
+                        && !crate::sync_store::is_likely_filename(&prev.title) =>
+                {
+                    prev.title.clone()
+                }
+                (Some(rt), _) => rt.to_string(),
+                (None, Some(prev))
+                    if !crate::sync_store::is_likely_filename(&prev.title)
+                        || crate::sync_store::is_likely_filename(&title) =>
+                {
+                    prev.title.clone()
+                }
+                (None, _) => title,
+            };
+            let resolved_cover = req
+                .cover_url
+                .clone()
+                .or_else(|| prev_show.and_then(|p| p.cover_url.clone()));
+            let resolved_year = req
+                .release_year
+                .clone()
+                .filter(|y| !y.trim().is_empty())
+                .or_else(|| prev_show.map(|p| p.release_year.clone()).filter(|y| !y.trim().is_empty()))
+                .unwrap_or_default();
+            let resolved_duration = duration_secs.map(|d| d.round() as u64).or_else(|| {
+                if same_ep {
+                    prev_show.and_then(|p| p.duration_seconds)
+                } else {
+                    None
+                }
+            });
+            let item = WatchHistoryItem {
+                provider,
+                subject_id,
+                title: resolved_title,
+                cover_url: resolved_cover,
+                stype: if inferred_is_series { 2 } else { 1 },
+                release_year: resolved_year,
+                season,
+                episode,
+                timestamp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                duration_seconds: resolved_duration,
+                progress_seconds: start_secs.round() as u64,
+                completed: false,
+                stream_filename: stream_filename.clone(),
+            };
             hist.record_start(&item, start_secs.round() as u64);
             library.save_history(&hist);
+            true
+        } else {
+            false
+        };
+        if saved
+            && let Ok(rev) =
+                crate::routes::history::record_history_mutation(library, Some(history_key_str), Vec::new())
+        {
+            if let Some(uid) = library.user_id.clone()
+                && state.firestore.is_some()
+            {
+                let app_bg = Arc::clone(state);
+                let lib_bg = state.accounts.library_for(&uid).await;
+                if let Some(lib_arc) = lib_bg {
+                    tokio::spawn(async move {
+                        crate::routes::history::persist_history_cloud(&app_bg, &lib_arc, rev).await;
+                    });
+                }
+            }
         }
     }
 

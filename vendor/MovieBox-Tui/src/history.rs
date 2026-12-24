@@ -459,6 +459,10 @@ impl HistoryManager {
             if existing.season == item.season
                 && existing.episode == item.episode
                 && existing.progress_seconds >= progress
+                && existing.completed == completed
+                && existing.duration_seconds == duration
+                && existing.title == item.title
+                && existing.cover_url == item.cover_url
                 && (existing.timestamp >= item.timestamp
                     || item.timestamp.saturating_sub(existing.timestamp) < 60)
             {

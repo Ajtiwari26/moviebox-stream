@@ -12,6 +12,7 @@ export interface UnifiedAudioOption {
   label: string;
   sublabel?: string;
   active: boolean;
+  disabled?: boolean;
   kind: "shaka" | "dub";
   trackKey?: string;
   trackIndex?: number;
@@ -58,6 +59,7 @@ export function AudioSubtitleMenu({
   return (
     <div
       onClick={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
       className="stream-audio absolute z-40 overflow-hidden rounded-2xl border border-white/15 bg-[#131317]/95 shadow-2xl backdrop-blur-2xl"
     >
       <div className="flex items-center justify-between border-b border-white/10 px-5 py-3">
@@ -93,13 +95,18 @@ export function AudioSubtitleMenu({
               <div className="space-y-1">
                 {audioOptions.map((opt) => (
                   <button
-                    key={opt.trackKey ?? opt.id}
+                    key={opt.id}
                     type="button"
-                    onClick={() => onSelectAudio(opt)}
+                    disabled={opt.disabled}
+                    onClick={() => {
+                      if (!opt.disabled) onSelectAudio(opt);
+                    }}
                     className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors ${
                       opt.active
                         ? "bg-[#E50914] text-white"
-                        : "bg-white/5 text-[#D4D4D8] hover:bg-white/10"
+                        : opt.disabled
+                          ? "cursor-not-allowed bg-white/5 text-[#71717A] opacity-70"
+                          : "bg-white/5 text-[#D4D4D8] hover:bg-white/10"
                     }`}
                   >
                     <span>

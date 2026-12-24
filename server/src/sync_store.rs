@@ -34,6 +34,35 @@ pub fn history_key(provider: &str, subject_id: &str, season: usize, episode: usi
     )
 }
 
+pub fn history_show_key(
+    provider: &str,
+    subject_id: &str,
+    stype: i64,
+    title: &str,
+    release_year: &str,
+) -> String {
+    let prov = provider.trim().to_ascii_lowercase();
+    let sid = subject_id.trim();
+    if !sid.is_empty() {
+        format!("{prov}::{sid}::{stype}")
+    } else {
+        let clean = moviebox_tui::providers::moviebox::clean_moviebox_title(title)
+            .to_ascii_lowercase();
+        format!("{prov}::title::{clean}::{stype}::{}", release_year.trim())
+    }
+}
+
+pub fn is_likely_filename(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    lower.ends_with(".mkv")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".avi")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".flv")
+        || lower.ends_with(".ts")
+}
+
 pub fn like_key(provider: &str, subject_id: &str) -> String {
     format!(
         "{}::{}",
@@ -115,6 +144,16 @@ fn default_stype() -> i64 {
 impl SyncedHistoryItem {
     pub fn key(&self) -> String {
         history_key(&self.provider, &self.subject_id, self.season, self.episode)
+    }
+
+    pub fn show_key(&self) -> String {
+        history_show_key(
+            &self.provider,
+            &self.subject_id,
+            self.stype,
+            &self.title,
+            &self.release_year,
+        )
     }
 
     pub fn from_watch_item(item: &WatchHistoryItem, updated_at_ms: i64) -> Self {
@@ -409,18 +448,19 @@ pub fn merge_history(
         if item.provider.trim().is_empty() || item.subject_id.trim().is_empty() || item.title.trim().is_empty() {
             continue;
         }
-        let k = item.key();
+        let ep_key = item.key();
+        let show_key = item.show_key();
         let item_ts = if item.updated_at_ms > 0 {
             item.updated_at_ms
         } else {
             (item.timestamp as i64).saturating_mul(1000)
         };
-        let del_ts = tomb.get(&k).copied().unwrap_or(0);
+        let del_ts = tomb.get(&ep_key).copied().unwrap_or(0);
         if del_ts > 0 && item_ts <= del_ts {
             continue;
         }
         if del_ts > 0 && item_ts > del_ts {
-            tomb.remove(&k);
+            tomb.remove(&ep_key);
             modified = true;
         }
         let mut norm = item.clone();
@@ -428,25 +468,49 @@ pub fn merge_history(
         if norm.timestamp == 0 && item_ts > 0 {
             norm.timestamp = (item_ts / 1000) as u64;
         }
-        match map.get(&k) {
+        match map.get(&show_key) {
             None => {
-                map.insert(k, norm);
+                map.insert(show_key, norm);
                 modified = true;
             }
-            Some(existing) if norm.updated_at_ms > existing.updated_at_ms => {
-                if norm.stream_filename.is_none() {
-                    norm.stream_filename = existing.stream_filename.clone();
+            Some(existing) => {
+                let same_ep = existing.season == norm.season && existing.episode == norm.episode;
+                let norm_wins = norm.updated_at_ms > existing.updated_at_ms
+                    || (norm.updated_at_ms == existing.updated_at_ms
+                        && (norm.season, norm.episode, norm.progress_seconds, norm.completed)
+                            > (
+                                existing.season,
+                                existing.episode,
+                                existing.progress_seconds,
+                                existing.completed,
+                            ));
+                if norm_wins {
+                    if same_ep {
+                        if norm.stream_filename.is_none() {
+                            norm.stream_filename = existing.stream_filename.clone();
+                        }
+                        if norm.duration_seconds.is_none() {
+                            norm.duration_seconds = existing.duration_seconds;
+                        }
+                    }
+                    if norm.cover_url.is_none() {
+                        norm.cover_url = existing.cover_url.clone();
+                    }
+                    if norm.release_year.trim().is_empty() && !existing.release_year.trim().is_empty() {
+                        norm.release_year = existing.release_year.clone();
+                    }
+                    if is_likely_filename(&norm.title) && !is_likely_filename(&existing.title) {
+                        norm.title = existing.title.clone();
+                    }
+                    map.insert(show_key, norm);
+                    modified = true;
+                } else if same_ep && existing.cover_url.is_none() && norm.cover_url.is_some() {
+                    let mut updated = existing.clone();
+                    updated.cover_url = norm.cover_url;
+                    map.insert(show_key, updated);
+                    modified = true;
                 }
-                if norm.cover_url.is_none() {
-                    norm.cover_url = existing.cover_url.clone();
-                }
-                if norm.duration_seconds.is_none() {
-                    norm.duration_seconds = existing.duration_seconds;
-                }
-                map.insert(k, norm);
-                modified = true;
             }
-            Some(_) => {}
         }
     }
 
@@ -456,14 +520,22 @@ pub fn merge_history(
     prune_tombstones(&mut tomb, now);
 
     // Check exact equality against server_items to avoid spurious revision bumps
-    if !modified
-        && merged.len() == server_items.len()
-        && merged
-            .iter()
-            .all(|m| server_items.iter().any(|s| s.key() == m.key() && s.updated_at_ms == m.updated_at_ms))
-    {
+    let unchanged = merged.len() == server_items.len()
+        && tomb == *server_deleted
+        && merged.iter().all(|m| {
+            server_items.iter().any(|s| {
+                s.key() == m.key()
+                    && s.updated_at_ms == m.updated_at_ms
+                    && s.progress_seconds == m.progress_seconds
+                    && s.duration_seconds == m.duration_seconds
+                    && s.completed == m.completed
+                    && s.title == m.title
+            })
+        });
+    if unchanged {
         return (merged, tomb, false);
     }
+    let _ = modified;
     (merged, tomb, true)
 }
 
@@ -829,5 +901,51 @@ mod tests {
         assert_eq!(merged[0].progress_seconds, 1200);
         assert_eq!(merged[0].stream_filename.as_deref(), Some("show.1080p.mkv"));
         assert_eq!(merged[0].duration_seconds, Some(3600));
+    }
+
+    #[test]
+    fn merge_history_replaces_old_episode_without_leaking_duration_or_filename() {
+        let ep1 = SyncedHistoryItem {
+            provider: "moviebox".into(),
+            subject_id: "99".into(),
+            title: "Severance".into(),
+            cover_url: Some("https://img/sev.jpg".into()),
+            stype: 2,
+            release_year: "2022".into(),
+            season: 1,
+            episode: 1,
+            timestamp: 100,
+            duration_seconds: Some(3200),
+            progress_seconds: 3150,
+            completed: true,
+            stream_filename: Some("Severance.S01E01.1080p.mkv".into()),
+            updated_at_ms: 100_000,
+            device_id: Some("web".into()),
+        };
+        let ep2 = SyncedHistoryItem {
+            title: "Severance.S01E02.720p.mkv".into(),
+            cover_url: None,
+            season: 1,
+            episode: 2,
+            timestamp: 200,
+            duration_seconds: None,
+            progress_seconds: 420,
+            completed: false,
+            stream_filename: None,
+            updated_at_ms: 200_000,
+            device_id: Some("mobile".into()),
+            ..ep1.clone()
+        };
+        let (merged, _, changed) = merge_history(&[ep1], &HashMap::new(), &[ep2], &[], 300_000);
+        assert!(changed);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].season, 1);
+        assert_eq!(merged[0].episode, 2);
+        assert_eq!(merged[0].title, "Severance");
+        assert_eq!(merged[0].cover_url.as_deref(), Some("https://img/sev.jpg"));
+        assert_eq!(merged[0].progress_seconds, 420);
+        assert_eq!(merged[0].duration_seconds, None);
+        assert_eq!(merged[0].stream_filename, None);
+        assert!(!merged[0].completed);
     }
 }

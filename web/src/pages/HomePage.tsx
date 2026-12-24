@@ -32,7 +32,10 @@ export function HomePage() {
   };
 
   useEffect(() => {
-    load();
+    void load();
+    const onSynced = () => void load();
+    window.addEventListener("moviebox:synced", onSynced);
+    return () => window.removeEventListener("moviebox:synced", onSynced);
   }, []);
 
   if (loading) {

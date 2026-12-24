@@ -83,6 +83,7 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
                       progress_pct: r.duration_seconds
                         ? Math.min(100, (r.progress_seconds / r.duration_seconds) * 100)
                         : null,
+                      completed: r.completed,
                     },
                   }
                 : prev,
@@ -162,6 +163,7 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
 
   const matchesResumeSelection = Boolean(
     titleData?.resume &&
+      !titleData.resume.completed &&
       titleData.resume.progress_seconds > 30 &&
       (!isSeries ||
         (titleData.resume.season === selectedSeason &&
@@ -675,8 +677,13 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
                       type="button"
                       onClick={() => {
                         setSelectedEpisode(ep.number);
+                        const qs = new URLSearchParams({
+                          season: String(ep.season),
+                          episode: String(ep.number),
+                        });
+                        if (details.title) qs.set("title", details.title);
                         navigate(
-                          `/watch/${encodeURIComponent(provider)}/${encodeURIComponent(activeSubjectId)}?season=${ep.season}&episode=${ep.number}`,
+                          `/watch/${encodeURIComponent(provider)}/${encodeURIComponent(activeSubjectId)}?${qs.toString()}`,
                         );
                       }}
                       aria-label={`Play S${ep.season} E${ep.number}`}

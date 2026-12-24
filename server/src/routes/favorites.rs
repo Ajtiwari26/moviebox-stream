@@ -116,15 +116,47 @@ async fn toggle_favorite(
         r
     };
 
-    if let (Some(fs), Some(uid)) = (&app.firestore, &state.user_id)
-        && let Ok(doc) = state.export_likes_doc()
-    {
-        if let Err(e) = fs.set_json(&format!("users/{uid}/sync/likes"), &doc).await {
-            log::warn!("Cloud likes write failed for {uid}: {}", e.message);
-        } else {
-            app.accounts
-                .bump_revision_and_persist_user(&app, Some(uid), None, Some(rev), None, None)
-                .await;
+    if let (Some(fs), Some(uid)) = (&app.firestore, &state.user_id) {
+        let user_lock = app.accounts.sync_lock(uid).await;
+        let _guard = user_lock.lock().await;
+        let now = now_ms();
+        if let Ok(mut local_doc) = state.export_likes_doc() {
+            let mut merged_rev = rev.max(local_doc.revision);
+            if let Ok(Some(remote)) = fs
+                .get_json::<crate::sync_store::LikesDoc>(&format!("users/{uid}/sync/likes"))
+                .await
+            {
+                let (merged_items, merged_del, changed) = crate::sync_store::merge_likes(
+                    &remote.items,
+                    &remote.deleted,
+                    &local_doc.items,
+                    &crate::sync_store::tombstones_to_vec(&local_doc.deleted),
+                    now,
+                );
+                merged_rev = if changed {
+                    now.max(remote.revision + 1).max(local_doc.revision + 1)
+                } else {
+                    remote.revision.max(local_doc.revision)
+                };
+                local_doc = crate::sync_store::LikesDoc {
+                    items: merged_items,
+                    deleted: merged_del,
+                    revision: merged_rev,
+                };
+                let _ = state.apply_likes_doc(local_doc.clone());
+            } else {
+                local_doc.revision = merged_rev;
+            }
+            if let Err(e) = fs
+                .set_json(&format!("users/{uid}/sync/likes"), &local_doc)
+                .await
+            {
+                log::warn!("Cloud likes write failed for {uid}: {}", e.message);
+            } else {
+                app.accounts
+                    .bump_revision_and_persist_user(&app, Some(uid), None, Some(merged_rev), None, None)
+                    .await;
+            }
         }
     }
 

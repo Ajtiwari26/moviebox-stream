@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { API_BASE, api, apiUrl, subscribeThumbJobEvents } from "../../api/client";
 import { useSubtitleStyles } from "../../hooks/useSubtitleStyles";
-import { markPrefsDirtyAndSync } from "../../services/syncClient";
+import { markPrefsDirtyAndSync, schedulePrefsSync } from "../../services/syncClient";
 import type {
   AudioDubOption,
   Episode,
@@ -32,6 +32,7 @@ import type {
   Season,
   StreamOption,
   SubtitleOption,
+  SubtitleStyleSettings,
 } from "../../types/api";
 import { formatTime } from "../../utils/format";
 import { parseThumbnailSpritesVtt, type ThumbnailCue, type VttCue } from "../../utils/vttParser";
@@ -48,6 +49,11 @@ import {
   type SkipSegment,
 } from "./skipSegments";
 import { SubtitleOverlay } from "./SubtitleOverlay";
+import {
+  getAudioTrackCompositeKey,
+  isDuplicateSubtitleTrack,
+  resolveShakaAudioTrack,
+} from "./trackUtils";
 import { UpNextOverlay } from "./UpNextOverlay";
 import {
   computeVideoScale,
@@ -64,10 +70,6 @@ type PreparePlaySession = PreparePlayResponse & {
   generation?: number | null;
   processing_mode?: string | null;
 };
-
-function getAudioTrackKey(t: shaka.extern.AudioTrack): string {
-  return `${t.language}|${t.label ?? ""}|${(t.roles ?? []).join(",")}|${t.channelsCount ?? 0}`;
-}
 
 interface ShakaErrorDetail {
   severity?: number;
@@ -199,6 +201,7 @@ export function NetflixPlayer({
   const playbackRateRef = useRef(1);
   const preferredAudioIdRef = useRef<string | null>(null);
   const preferredAudioLangRef = useRef<string | null>(null);
+  const preferredAudioLabelRef = useRef<string | null>(null);
   const userPickedSubRef = useRef(false);
   const triedReleaseKeysRef = useRef<Set<string>>(new Set());
   const pendingSeekRef = useRef<number | null>(null);
@@ -291,6 +294,8 @@ export function NetflixPlayer({
     const english = subtitles.find((s) => s.name.toLowerCase().includes("english"));
     return english?.id ?? subtitles[0]?.id ?? null;
   });
+  const activeSubtitleIdRef = useRef<string | null>(activeSubtitleId);
+  activeSubtitleIdRef.current = activeSubtitleId;
 
   const [thumbCues, setThumbCues] = useState<ThumbnailCue[]>([]);
   const [feedbackBadge, setFeedbackBadge] = useState<string | null>(null);
@@ -299,7 +304,33 @@ export function NetflixPlayer({
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
 
-  const { styles, updateStyle, resetStyles } = useSubtitleStyles();
+  const { styles, updateStyle: rawUpdateStyle, resetStyles: rawResetStyles } = useSubtitleStyles();
+  const updateStyle = useCallback(
+    <K extends keyof SubtitleStyleSettings>(key: K, value: SubtitleStyleSettings[K]) => {
+      rawUpdateStyle(key, value);
+      schedulePrefsSync();
+    },
+    [rawUpdateStyle],
+  );
+  const resetStyles = useCallback(() => {
+    rawResetStyles();
+    schedulePrefsSync();
+  }, [rawResetStyles]);
+
+  useEffect(() => {
+    const onSynced = () => {
+      try {
+        const saved = localStorage.getItem("moviebox_video_fit_mode");
+        if (saved === "auto" || saved === "fit" || saved === "fill") {
+          setVideoFitMode(saved);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener("moviebox:synced", onSynced);
+    return () => window.removeEventListener("moviebox:synced", onSynced);
+  }, []);
 
   // Keep latest mutable refs synced without invalidating timers/callbacks
   sessionIdRef.current = session.session_id;
@@ -390,10 +421,11 @@ export function NetflixPlayer({
     return () => ro.disconnect();
   }, []);
 
-  // Reset tried failover mirror set when switching episode/title
+  // Reset tried failover mirror set and subtitle pick state when switching episode/title
   useEffect(() => {
     triedReleaseKeysRef.current.clear();
     autoFailoverCountRef.current = 0;
+    userPickedSubRef.current = false;
   }, [subjectId, season, episode]);
 
   // Reset per-session URL/offset when session prop switches (and hard-reset playback state on new session_id)
@@ -425,7 +457,6 @@ export function NetflixPlayer({
     seekingTranscodeRef.current = false;
     setSeekingLabel(null);
     setTapToStart(false);
-    userPickedSubRef.current = false;
     lastProgressRef.current = { time: nextResume, at: Date.now() };
 
     if (isNewSession) {
@@ -469,13 +500,7 @@ export function NetflixPlayer({
           (tr.language && tr.language !== "und" ? tr.language.toUpperCase() : "Captions");
         const norm = langLabel.toLowerCase();
         const duplicate =
-          seenKeys.has(norm) ||
-          rewritten.some(
-            (s) =>
-              tr.language &&
-              tr.language !== "und" &&
-              s.name.toLowerCase().includes(tr.language.toLowerCase()),
-          );
+          seenKeys.has(norm) || isDuplicateSubtitleTrack(rewritten, tr);
         if (duplicate) continue;
         seenKeys.add(norm);
         items.push({
@@ -500,6 +525,25 @@ export function NetflixPlayer({
       });
     }
   }, [mergedSubtitles]);
+
+  // Keep Shaka's native text track selection/visibility aligned with activeSubtitleId
+  // across auto-selection, user selection, and HLS generation reloads.
+  useEffect(() => {
+    const player = shakaRef.current;
+    if (!player) return;
+    if (activeSubtitleId && activeSubtitleId.startsWith("shaka-text-")) {
+      const rawId = Number(activeSubtitleId.slice("shaka-text-".length));
+      const match = player.getTextTracks().find((t) => t.id === rawId);
+      if (match) {
+        player.selectTextTrack(match);
+        player.setTextTrackVisibility(true);
+      } else {
+        player.setTextTrackVisibility(false);
+      }
+    } else {
+      player.setTextTrackVisibility(false);
+    }
+  }, [activeSubtitleId, shakaTextTracks, playUrl]);
 
   const activeSubtitle = useMemo(
     () => mergedSubtitles.find((s) => s.id === activeSubtitleId) ?? null,
@@ -865,6 +909,7 @@ export function NetflixPlayer({
         stableSinceRef.current = 0;
         player.configure({
           preferredAudioLanguage: preferredAudioLangRef.current ?? "",
+          preferredAudioLabel: preferredAudioLabelRef.current ?? "",
           abr: { restrictions: { maxHeight: initialAbrMaxHeight } },
           streaming: { bufferingGoal: 6, rebufferingGoal: 0.5 },
         });
@@ -892,24 +937,42 @@ export function NetflixPlayer({
           ceilingRef.current = lockedH;
         }
 
-        // Re-apply preferred composite audio track identity (fallback to language match).
-        if (preferredAudioIdRef.current || preferredAudioLangRef.current) {
+        // Re-apply preferred composite audio track identity (fallback to label, then language match).
+        if (preferredAudioIdRef.current || preferredAudioLabelRef.current || preferredAudioLangRef.current) {
           const tracks = player.getAudioTracks();
           const exactMatch = preferredAudioIdRef.current
-            ? tracks.find((t) => getAudioTrackKey(t) === preferredAudioIdRef.current)
+            ? tracks.find((t) => getAudioTrackCompositeKey(t) === preferredAudioIdRef.current)
             : undefined;
+          const labelMatch =
+            !exactMatch && preferredAudioLabelRef.current
+              ? tracks.find((t) => t.label === preferredAudioLabelRef.current)
+              : undefined;
           const langMatch =
-            !exactMatch && preferredAudioLangRef.current
+            !exactMatch && !labelMatch && preferredAudioLangRef.current
               ? tracks.find(
                   (t) =>
                     t.language === preferredAudioLangRef.current ||
                     t.label === preferredAudioLangRef.current,
                 )
               : undefined;
-          const targetTrack = exactMatch ?? langMatch;
+          const targetTrack = exactMatch ?? labelMatch ?? langMatch;
           if (targetTrack && !targetTrack.active) {
-            player.selectAudioTrack(targetTrack);
+            player.selectAudioTrack(targetTrack, 2);
           }
+        }
+
+        const currentSubId = activeSubtitleIdRef.current;
+        if (currentSubId && currentSubId.startsWith("shaka-text-")) {
+          const rawId = Number(currentSubId.slice("shaka-text-".length));
+          const textMatch = player.getTextTracks().find((t) => t.id === rawId);
+          if (textMatch) {
+            player.selectTextTrack(textMatch);
+            player.setTextTrackVisibility(true);
+          } else {
+            player.setTextTrackVisibility(false);
+          }
+        } else {
+          player.setTextTrackVisibility(false);
         }
 
         syncTracks();
@@ -1103,12 +1166,14 @@ export function NetflixPlayer({
             (relative >= 0 && bufferedAhead(v.seekable, relative) > 1.5))) {
           setSeekingLabel(null);
           v.currentTime = relative;
+          currentTimeRef.current = clamped;
           setCurrentTime(clamped);
           return;
         }
 
         // Optimistic seek indicator + coalesce rapid keyboard/click seeks (150ms) before spawning FFmpeg.
         setSeekingLabel(`Seeking to ${formatTime(clamped)}...`);
+        currentTimeRef.current = clamped;
         setCurrentTime(clamped);
 
         // A newer epoch interrupts the older FFmpeg readiness wait on the server.
@@ -1187,6 +1252,7 @@ export function NetflixPlayer({
       }
 
       v.currentTime = clamped;
+      currentTimeRef.current = clamped;
       setCurrentTime(clamped);
     },
     [duration, flashBadge, revealHud, session.mode, session.session_id, startOffset, activeGeneration],
@@ -1603,7 +1669,7 @@ export function NetflixPlayer({
           `Track ${idx + 1}`;
         items.push({
           id: `shaka-${idx}-${tr.language}`,
-          trackKey: getAudioTrackKey(tr),
+          trackKey: getAudioTrackCompositeKey(tr),
           trackIndex: idx,
           label,
           sublabel: probeMatch?.language?.toUpperCase(),
@@ -1616,8 +1682,9 @@ export function NetflixPlayer({
         items.push({
           id: `probe-${a.index}`,
           label: a.title || a.language.toUpperCase(),
-          sublabel: a.codec,
+          sublabel: a.codec ? `${a.codec} · fixed` : "fixed",
           active: idx === 0,
+          disabled: true,
           kind: "shaka",
         });
       });
@@ -1625,6 +1692,7 @@ export function NetflixPlayer({
 
     if (dubOptions.length > 1) {
       dubOptions.forEach((d) => {
+        if (!d.subject_id) return;
         items.push({
           id: `dub-${d.subject_id}`,
           label: `${d.label} (Provider Dub)`,
@@ -1818,23 +1886,43 @@ export function NetflixPlayer({
   const selectLockedQuality = (height: number) => applyQualitySelection(height, true);
 
   const handleSelectAudio = (opt: UnifiedAudioOption) => {
+    if (opt.disabled) return;
     if (opt.kind === "dub") {
       const dubId = opt.id.replace(/^dub-/, "");
-      onSelectDubSubject?.(dubId, currentTime);
+      if (dubId === activeDubSubjectId) {
+        setAudioMenuOpen(false);
+        return;
+      }
+      onSelectDubSubject?.(dubId, currentTimeRef.current);
       setAudioMenuOpen(false);
       return;
     }
     const player = shakaRef.current;
-    if (!player) return;
-    const matchIdx = opt.trackIndex ?? Number(opt.id.split("-")[1]);
-    const track = shakaAudioTracks[matchIdx];
+    if (!player) {
+      flashBadge("Audio track unavailable on this stream");
+      return;
+    }
+    const liveTracks = player.getAudioTracks();
+    const track = resolveShakaAudioTrack(liveTracks, opt);
     if (track) {
-      preferredAudioIdRef.current = getAudioTrackKey(track);
+      preferredAudioIdRef.current = getAudioTrackCompositeKey(track);
       preferredAudioLangRef.current = track.language || track.label || null;
+      preferredAudioLabelRef.current = track.label || null;
+      player.configure({
+        preferredAudioLanguage: track.language ?? "",
+        preferredAudioLabel: track.label ?? "",
+      });
       if (!track.active) player.selectAudioTrack(track, 2);
       setAudioMenuOpen(false);
       setShakaAudioTracks(player.getAudioTracks());
+      window.setTimeout(() => {
+        if (shakaRef.current === player) {
+          setShakaAudioTracks(player.getAudioTracks());
+        }
+      }, 150);
       flashBadge(`Audio: ${opt.label}`);
+    } else {
+      flashBadge("Audio track unavailable on this stream");
     }
   };
 
@@ -2055,7 +2143,9 @@ export function NetflixPlayer({
             setNativeSize({ w: v.videoWidth, h: v.videoHeight });
           }
           if (Number.isFinite(v.duration) && v.duration > 0) {
-            setDuration((prev) => (session.duration_secs ? session.duration_secs : Math.max(prev, v.duration)));
+            const nextDur = session.duration_secs ? session.duration_secs : Math.max(durationRef.current, v.duration);
+            durationRef.current = nextDur;
+            setDuration(nextDur);
           }
           if (
             session.mode === "shaka" &&
@@ -2072,6 +2162,7 @@ export function NetflixPlayer({
             const target = pendingSeekRef.current;
             pendingSeekRef.current = null;
             v.currentTime = target;
+            currentTimeRef.current = target;
             setCurrentTime(target);
           }
           setBuffering(false);
@@ -2083,6 +2174,7 @@ export function NetflixPlayer({
             lastProgressRef.current = { time: v.currentTime, at: Date.now() };
           }
           const abs = startOffset + v.currentTime;
+          currentTimeRef.current = abs;
           setCurrentTime(abs);
           const totalDur = session.duration_secs ?? (Number.isFinite(v.duration) ? v.duration : 0);
           if (totalDur > 0 && v.buffered.length > 0) {

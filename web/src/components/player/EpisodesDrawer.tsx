@@ -35,6 +35,7 @@ export function EpisodesDrawer({
   return (
     <div
       onClick={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
       className="fixed inset-y-0 right-0 z-50 flex w-[min(380px,88vw)] flex-col border-l border-white/10 bg-[#0d0d11]/95 text-white shadow-2xl backdrop-blur-2xl"
     >
       <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">

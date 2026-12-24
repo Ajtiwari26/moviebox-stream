@@ -23,6 +23,7 @@ export function UpNextOverlay({
   return (
     <div
       onClick={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
       className="stream-next absolute z-30 overflow-y-auto rounded-2xl border border-white/20 bg-[#131317]/95 p-4 shadow-2xl backdrop-blur-xl"
     >
       <div className="flex items-start justify-between gap-2">

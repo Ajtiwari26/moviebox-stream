@@ -59,7 +59,7 @@ export function HistoryPage() {
         subject_id: item.subject_id,
         title: item.title,
         cover_url: item.cover_url,
-        is_series: item.stype === 2,
+        is_series: item.stype === 2 || item.season > 0 || item.episode > 0,
         release_year: item.release_year || null,
         season: item.season,
         episode: item.episode,
@@ -207,7 +207,14 @@ export function HistoryPage() {
                     </div>
                     <p className="mt-1 text-xs text-[#A1A1AA]">
                       {providerLabel(item.provider)}
-                      {item.stype === 2 && item.season > 0 && ` · S${item.season} E${item.episode}`}
+                      {(item.season > 0 || item.episode > 0) &&
+                        ` · ${
+                          item.season > 0 && item.episode > 0
+                            ? `S${item.season} E${item.episode}`
+                            : item.season > 0
+                              ? `S${item.season}`
+                              : `E${item.episode}`
+                        }`}
                       {item.release_year && ` · ${item.release_year}`}
                     </p>
                   </div>

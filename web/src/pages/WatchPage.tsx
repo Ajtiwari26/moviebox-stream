@@ -78,6 +78,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
 
   const [titleData, setTitleData] = useState<TitleDetailsResponse | null>(null);
   const [session, setSession] = useState<PreparePlayResponse | null>(null);
+  const [loadedRouteKey, setLoadedRouteKey] = useState<string>("");
   const [externalSubtitles, setExternalSubtitles] = useState<SubtitleOption[]>([]);
   const [embeddedSubtitles, setEmbeddedSubtitles] = useState<SubtitleOption[]>([]);
   const subtitles = useMemo(
@@ -118,7 +119,9 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
     };
   }, []);
 
-  const routeKey = `${provider}::${id}::${tvRelayKey ?? ""}::${dlId ?? ""}::${seasonParam}::${episodeParam}::${initialTitleParam}`;
+  const routeKey = `${provider}::${id}::${tvRelayKey ?? ""}::${dlId ?? ""}::${seasonParam}::${episodeParam}`;
+  const titleDataRef = useRef<TitleDetailsResponse | null>(titleData);
+  titleDataRef.current = titleData;
 
   useEffect(() => {
     let cancelled = false;
@@ -129,32 +132,39 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
     setSwitchNotice(null);
     setResumeOverrideSecs(null);
     setSession(null);
+    setLoadedRouteKey("");
     setAvailableStreams([]);
     setSkipSegments([]);
     setQualityLocked(false);
     setExternalSubtitles([]);
     setEmbeddedSubtitles([]);
-    setTitleData((prev) =>
-      prev && prev.details.id.provider === provider && prev.details.id.value === id ? prev : null,
-    );
+    const matchingExistingTitle =
+      titleDataRef.current &&
+      titleDataRef.current.details.id.provider === provider &&
+      titleDataRef.current.details.id.value === id
+        ? titleDataRef.current
+        : null;
+    setTitleData(matchingExistingTitle);
 
     const qs = searchParamsRef.current;
     const initReleaseKey = qs.get("release_key");
     const initStreamFilename = qs.get("stream");
     const initResumeAt = Number(qs.get("t") ?? "0") || 0;
+    const initTitle = matchingExistingTitle?.details.title || qs.get("title") || "";
 
     const bootstrap = async () => {
       // Case 1: Live TV stream
       if (tvRelayKey) {
         const prep = await api.preparePlay({
           tv_relay_key: tvRelayKey,
-          title: initialTitleParam || "Live TV",
+          title: initTitle || "Live TV",
         });
         if (cancelled) {
           api.stopPlayerSession(prep.session_id);
           return;
         }
         activeSessionIdRef.current = prep.session_id;
+        setLoadedRouteKey(routeKey);
         setSession(prep);
         setAvailableStreams([]);
         setExternalSubtitles([]);
@@ -166,7 +176,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
       if (dlId) {
         const prep = await api.preparePlay({
           download_id: dlId,
-          title: initialTitleParam || "Offline Playback",
+          title: initTitle || "Offline Playback",
           start_secs: initResumeAt,
         });
         if (cancelled) {
@@ -174,6 +184,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
           return;
         }
         activeSessionIdRef.current = prep.session_id;
+        setLoadedRouteKey(routeKey);
         setSession(prep);
         setAvailableStreams([]);
         setExternalSubtitles([]);
@@ -196,8 +207,17 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
           preferred_stream_filename: initStreamFilename ?? undefined,
           provider,
           subject_id: id,
-          title: initialTitleParam || undefined,
-          is_series: seasonParam > 0 || episodeParam > 0,
+          title: initTitle || undefined,
+          cover_url: matchingExistingTitle?.details.poster_url,
+          release_year: matchingExistingTitle?.details.year,
+          is_series:
+            seasonParam > 0 ||
+            episodeParam > 0 ||
+            Boolean(
+              matchingExistingTitle &&
+                (matchingExistingTitle.details.media_type.toLowerCase() === "series" ||
+                  matchingExistingTitle.details.seasons.length > 0),
+            ),
           season: seasonParam,
           episode: episodeParam,
           start_secs: initResumeAt,
@@ -208,6 +228,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         }
         fastPrep = prep;
         activeSessionIdRef.current = prep.session_id;
+        setLoadedRouteKey(routeKey);
         setSession(prep);
         setEmbeddedSubtitles(prep.embedded_subtitles);
         setLoading(false);
@@ -278,6 +299,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         initResumeAt > 0
           ? initResumeAt
           : td.resume &&
+              !td.resume.completed &&
               td.resume.season === effSeasonFb &&
               td.resume.episode === effEpisodeFb &&
               td.resume.progress_seconds > 10
@@ -304,6 +326,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
       }
 
       activeSessionIdRef.current = prep.session_id;
+      setLoadedRouteKey(routeKey);
       setSession(prep);
       setExternalSubtitles(streamRes.subtitles);
       setEmbeddedSubtitles(prep.embedded_subtitles);
@@ -335,7 +358,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         activeSessionIdRef.current = null;
       }
     };
-  }, [routeKey, provider, id, tvRelayKey, dlId, seasonParam, episodeParam, initialTitleParam]);
+  }, [routeKey, provider, id, tvRelayKey, dlId, seasonParam, episodeParam]);
 
   // Switch stream quality / mirror in-place without unmounting player or dropping subtitles/volume
   const handleSelectStream = useCallback(
@@ -556,7 +579,9 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
     };
   }, [flatEpisodes, effSeason, effEpisode]);
 
-  if (loading) {
+  const sessionMatchesRoute = loadedRouteKey === routeKey;
+
+  if (loading || (!error && session && !sessionMatchesRoute)) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-black text-white">
         <Loader2 className="h-10 w-10 animate-spin text-[#E50914]" />
@@ -567,7 +592,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
     );
   }
 
-  if (error || !session) {
+  if (error || !session || !sessionMatchesRoute) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-[#0B0B0F] px-6 text-center text-white">
         <p className="max-w-lg text-lg font-semibold text-red-400">{error ?? "Stream unavailable"}</p>
@@ -598,6 +623,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         </div>
       )}
       <NetflixPlayer
+        key={`${provider}::${id}::${tvRelayKey ?? ""}::${dlId ?? ""}::${effSeason}::${effEpisode}`}
         selectedHeight={selectedHeight}
         setSelectedHeight={setSelectedHeight}
         qualityLocked={qualityLocked}
@@ -626,7 +652,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         switchingStream={switchingStream}
         onSelectStream={handleSelectStream}
         onSelectQualityMode={handleSelectQualityMode}
-        dubOptions={details?.dubs ?? []}
+        dubOptions={details?.dubs.filter((d) => Boolean(d.subject_id)) ?? []}
         activeDubSubjectId={id}
         onSelectDubSubject={(newSubjectId, atSecs) => {
           const qs = new URLSearchParams(searchParams);
@@ -638,7 +664,12 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         prevEpisode={prevEpisode}
         nextEpisode={nextEpisode}
         onSwitchEpisode={(ep) => {
-          setSearchParams({ season: String(ep.season), episode: String(ep.number) });
+          const qs = new URLSearchParams();
+          qs.set("season", String(ep.season));
+          qs.set("episode", String(ep.number));
+          const title = details?.title ?? initialTitleParam;
+          if (title) qs.set("title", title);
+          setSearchParams(qs);
         }}
         onBack={() => navigate(-1)}
       />

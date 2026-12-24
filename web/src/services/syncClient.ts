@@ -23,8 +23,49 @@ interface StoredRevisions {
 
 const ZERO_REVS: StoredRevisions = { history: 0, likes: 0, lists: 0, prefs: 0 };
 
+const PREFS_EXTRA_KEY = "stream_prefs_extra_v1";
+
+interface ExtraPrefs {
+  preferred_audio_lang: string | null;
+  preferred_sub_lang: string | null;
+  max_quality_height: number | null;
+  active_provider: string | null;
+}
+
+const EMPTY_EXTRA: ExtraPrefs = {
+  preferred_audio_lang: null,
+  preferred_sub_lang: null,
+  max_quality_height: null,
+  active_provider: null,
+};
+
 let inFlightCheck: Promise<SyncStatusResponse | null> | null = null;
 let lastStatus: SyncStatusResponse | null = null;
+let prefsSyncTimer: number | null = null;
+
+function readExtraPrefs(): ExtraPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_EXTRA_KEY);
+    if (!raw) return EMPTY_EXTRA;
+    const parsed = JSON.parse(raw) as Partial<ExtraPrefs>;
+    return {
+      preferred_audio_lang: typeof parsed.preferred_audio_lang === "string" ? parsed.preferred_audio_lang : null,
+      preferred_sub_lang: typeof parsed.preferred_sub_lang === "string" ? parsed.preferred_sub_lang : null,
+      max_quality_height: typeof parsed.max_quality_height === "number" ? parsed.max_quality_height : null,
+      active_provider: typeof parsed.active_provider === "string" ? parsed.active_provider : null,
+    };
+  } catch {
+    return EMPTY_EXTRA;
+  }
+}
+
+function writeExtraPrefs(next: ExtraPrefs): void {
+  try {
+    localStorage.setItem(PREFS_EXTRA_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function getOrCreateDeviceId(): string {
   try {
@@ -81,9 +122,14 @@ function writeRevisions(next: StoredRevisions): void {
 
 export function clearSyncSessionState(): void {
   lastStatus = null;
+  if (prefsSyncTimer !== null) {
+    window.clearTimeout(prefsSyncTimer);
+    prefsSyncTimer = null;
+  }
   try {
     localStorage.removeItem(REVISIONS_KEY);
     localStorage.removeItem(PREFS_UPDATED_KEY);
+    localStorage.removeItem(PREFS_EXTRA_KEY);
     localStorage.removeItem(ACTIVE_USER_KEY);
   } catch {
     // ignore storage errors
@@ -113,6 +159,7 @@ export function prepareAccountSession(userId: string | null | undefined, isGuest
 
 function buildLocalPrefs(): UserPrefs {
   const styles = getCurrentSubtitleStyles();
+  const extra = readExtraPrefs();
   let fit: "auto" | "fit" | "fill" = "auto";
   try {
     const rawFit = localStorage.getItem(VIDEO_FIT_KEY);
@@ -137,10 +184,10 @@ function buildLocalPrefs(): UserPrefs {
       sync_offset_secs: styles.syncOffsetSecs,
     },
     video_fit_mode: fit,
-    preferred_audio_lang: null,
-    preferred_sub_lang: null,
-    max_quality_height: null,
-    active_provider: null,
+    preferred_audio_lang: extra.preferred_audio_lang,
+    preferred_sub_lang: extra.preferred_sub_lang,
+    max_quality_height: extra.max_quality_height,
+    active_provider: extra.active_provider,
     updated_at_ms: updatedAt,
   };
 }
@@ -154,6 +201,12 @@ function applyRemotePrefs(prefs: UserPrefs): void {
     textColor: prefs.subtitle_styles.text_color,
     edgeStyle: prefs.subtitle_styles.edge_style,
     syncOffsetSecs: prefs.subtitle_styles.sync_offset_secs,
+  });
+  writeExtraPrefs({
+    preferred_audio_lang: prefs.preferred_audio_lang ?? null,
+    preferred_sub_lang: prefs.preferred_sub_lang ?? null,
+    max_quality_height: prefs.max_quality_height ?? null,
+    active_provider: prefs.active_provider ?? null,
   });
   try {
     localStorage.setItem(VIDEO_FIT_KEY, prefs.video_fit_mode);
@@ -178,8 +231,26 @@ export function markPrefsDirtyAndSync(): void {
       const revs = readRevisions();
       revs.prefs = Math.max(revs.prefs, res.revision);
       writeRevisions(revs);
+      if (res.prefs.updated_at_ms > prefs.updated_at_ms) {
+        applyRemotePrefs(res.prefs);
+        window.dispatchEvent(new CustomEvent("moviebox:synced", { detail: { prefs: res.prefs } }));
+      }
     })
     .catch(() => undefined);
+}
+
+export function schedulePrefsSync(delayMs = 400): void {
+  const now = Date.now();
+  try {
+    localStorage.setItem(PREFS_UPDATED_KEY, String(now));
+  } catch {
+    // ignore
+  }
+  if (prefsSyncTimer !== null) window.clearTimeout(prefsSyncTimer);
+  prefsSyncTimer = window.setTimeout(() => {
+    prefsSyncTimer = null;
+    markPrefsDirtyAndSync();
+  }, delayMs);
 }
 
 export function getLastSyncStatus(): SyncStatusResponse | null {

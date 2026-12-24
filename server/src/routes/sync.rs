@@ -187,26 +187,50 @@ async fn sync_history(
     Extension(library): Extension<Arc<Library>>,
     Json(req): Json<SyncHistoryRequest>,
 ) -> Result<Json<SyncHistoryResponse>, ApiError> {
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
-    let mut current = library.export_history_doc()?;
+    let local = library.export_history_doc()?;
+    let mut base_items = local.items.clone();
+    let mut base_deleted = local.deleted.clone();
+    let mut base_rev = local.revision;
+    let mut merged_with_remote = false;
+    let mut local_ahead_of_remote = false;
     if let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
         && let Ok(Some(remote)) = fs.get_json::<HistoryDoc>(&format!("users/{uid}/sync/history")).await
-        && remote.revision > current.revision
     {
-        current = remote;
+        let (items_lr, del_lr, ch_lr) = merge_history(
+            &remote.items,
+            &remote.deleted,
+            &local.items,
+            &tombstones_to_vec(&local.deleted),
+            now,
+        );
+        base_items = items_lr;
+        base_deleted = del_lr;
+        base_rev = remote.revision.max(local.revision);
+        merged_with_remote = true;
+        local_ahead_of_remote = ch_lr;
     }
 
     let (merged, tomb, changed) = merge_history(
-        &current.items,
-        &current.deleted,
+        &base_items,
+        &base_deleted,
         &req.items,
         &req.deleted_keys,
         now,
     );
-    let rev = if changed || current.revision == 0 {
-        now.max(current.revision + 1)
+    let needs_cloud_write = changed || local_ahead_of_remote || (!merged_with_remote && !merged.is_empty());
+    let rev = if changed || local_ahead_of_remote || base_rev == 0 {
+        now.max(base_rev + 1)
     } else {
-        current.revision
+        base_rev
     };
     let doc = HistoryDoc {
         items: merged,
@@ -214,7 +238,7 @@ async fn sync_history(
         revision: rev,
     };
     library.apply_history_doc(doc.clone())?;
-    if changed
+    if needs_cloud_write
         && let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
     {
         fs.set_json(&format!("users/{uid}/sync/history"), &doc)
@@ -251,26 +275,50 @@ async fn sync_likes(
     Extension(library): Extension<Arc<Library>>,
     Json(req): Json<SyncLikesRequest>,
 ) -> Result<Json<SyncLikesResponse>, ApiError> {
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
-    let mut current = library.export_likes_doc()?;
+    let local = library.export_likes_doc()?;
+    let mut base_items = local.items.clone();
+    let mut base_deleted = local.deleted.clone();
+    let mut base_rev = local.revision;
+    let mut local_ahead_of_remote = false;
+    let mut has_remote = false;
     if let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
         && let Ok(Some(remote)) = fs.get_json::<LikesDoc>(&format!("users/{uid}/sync/likes")).await
-        && remote.revision > current.revision
     {
-        current = remote;
+        let (items_lr, del_lr, ch_lr) = merge_likes(
+            &remote.items,
+            &remote.deleted,
+            &local.items,
+            &tombstones_to_vec(&local.deleted),
+            now,
+        );
+        base_items = items_lr;
+        base_deleted = del_lr;
+        base_rev = remote.revision.max(local.revision);
+        local_ahead_of_remote = ch_lr;
+        has_remote = true;
     }
 
     let (merged, tomb, changed) = merge_likes(
-        &current.items,
-        &current.deleted,
+        &base_items,
+        &base_deleted,
         &req.items,
         &req.deleted_keys,
         now,
     );
-    let rev = if changed || current.revision == 0 {
-        now.max(current.revision + 1)
+    let needs_cloud_write = changed || local_ahead_of_remote || (!has_remote && !merged.is_empty());
+    let rev = if changed || local_ahead_of_remote || base_rev == 0 {
+        now.max(base_rev + 1)
     } else {
-        current.revision
+        base_rev
     };
     let doc = LikesDoc {
         items: merged,
@@ -278,7 +326,7 @@ async fn sync_likes(
         revision: rev,
     };
     library.apply_likes_doc(doc.clone())?;
-    if changed
+    if needs_cloud_write
         && let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
     {
         fs.set_json(&format!("users/{uid}/sync/likes"), &doc).await?;
@@ -314,26 +362,50 @@ async fn sync_lists(
     Extension(library): Extension<Arc<Library>>,
     Json(req): Json<SyncListsRequest>,
 ) -> Result<Json<SyncListsResponse>, ApiError> {
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
-    let mut current = library.export_lists_doc()?;
+    let local = library.export_lists_doc()?;
+    let mut base_lists = local.lists.clone();
+    let mut base_deleted = local.deleted.clone();
+    let mut base_rev = local.revision;
+    let mut local_ahead_of_remote = false;
+    let mut has_remote = false;
     if let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
         && let Ok(Some(remote)) = fs.get_json::<ListsDoc>(&format!("users/{uid}/sync/lists")).await
-        && remote.revision > current.revision
     {
-        current = remote;
+        let (lists_lr, del_lr, ch_lr) = merge_lists(
+            &remote.lists,
+            &remote.deleted,
+            &local.lists,
+            &tombstones_to_vec(&local.deleted),
+            now,
+        );
+        base_lists = lists_lr;
+        base_deleted = del_lr;
+        base_rev = remote.revision.max(local.revision);
+        local_ahead_of_remote = ch_lr;
+        has_remote = true;
     }
 
     let (merged, tomb, changed) = merge_lists(
-        &current.lists,
-        &current.deleted,
+        &base_lists,
+        &base_deleted,
         &req.lists,
         &req.deleted_keys,
         now,
     );
-    let rev = if changed || current.revision == 0 {
-        now.max(current.revision + 1)
+    let needs_cloud_write = changed || local_ahead_of_remote || (!has_remote && !merged.is_empty());
+    let rev = if changed || local_ahead_of_remote || base_rev == 0 {
+        now.max(base_rev + 1)
     } else {
-        current.revision
+        base_rev
     };
     let doc = ListsDoc {
         lists: merged,
@@ -341,7 +413,7 @@ async fn sync_lists(
         revision: rev,
     };
     library.apply_lists_doc(doc.clone())?;
-    if changed
+    if needs_cloud_write
         && let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
     {
         fs.set_json(&format!("users/{uid}/sync/lists"), &doc).await?;
@@ -373,26 +445,39 @@ async fn sync_prefs(
     Extension(library): Extension<Arc<Library>>,
     Json(req): Json<SyncPrefsRequest>,
 ) -> Result<Json<SyncPrefsResponse>, ApiError> {
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
-    let mut current = library.export_prefs_doc()?;
+    let local = library.export_prefs_doc()?;
+    let mut base_prefs = local.prefs.clone();
+    let mut base_rev = local.revision;
+    let mut local_ahead_of_remote = false;
     if let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
         && let Ok(Some(remote)) = fs.get_json::<PrefsDoc>(&format!("users/{uid}/sync/prefs")).await
-        && remote.revision > current.revision
     {
-        current = remote;
+        let (merged_lr, ch_lr) = merge_prefs(&remote.prefs, &local.prefs);
+        base_prefs = merged_lr;
+        base_rev = remote.revision.max(local.revision);
+        local_ahead_of_remote = ch_lr;
     }
-    let (merged, changed) = merge_prefs(&current.prefs, &req.prefs);
-    let rev = if changed {
-        now.max(current.revision + 1)
+    let (merged, changed) = merge_prefs(&base_prefs, &req.prefs);
+    let rev = if changed || local_ahead_of_remote {
+        now.max(base_rev + 1)
     } else {
-        current.revision
+        base_rev
     };
     let doc = PrefsDoc {
         prefs: merged,
         revision: rev,
     };
     library.apply_prefs_doc(doc.clone())?;
-    if changed
+    if (changed || local_ahead_of_remote)
         && let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
     {
         fs.set_json(&format!("users/{uid}/sync/prefs"), &doc).await?;
@@ -417,12 +502,36 @@ async fn get_resume_for_title(
     Extension(library): Extension<Arc<Library>>,
     Path((provider, subject_id)): Path<(String, String)>,
 ) -> Result<Json<ResumeLookupResponse>, ApiError> {
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let mut doc = library.export_history_doc()?;
     if let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
         && let Ok(Some(remote)) = fs.get_json::<HistoryDoc>(&format!("users/{uid}/sync/history")).await
-        && remote.revision > doc.revision
     {
-        doc = remote;
+        let now = now_ms();
+        let (merged, tomb, changed_vs_remote) = merge_history(
+            &remote.items,
+            &remote.deleted,
+            &doc.items,
+            &tombstones_to_vec(&doc.deleted),
+            now,
+        );
+        let rev = if changed_vs_remote {
+            now.max(remote.revision + 1).max(doc.revision + 1)
+        } else {
+            remote.revision.max(doc.revision)
+        };
+        doc = HistoryDoc {
+            items: merged,
+            deleted: tomb,
+            revision: rev,
+        };
         let _ = library.apply_history_doc(doc.clone());
     }
     let prov = provider.trim().to_ascii_lowercase();
@@ -450,6 +559,37 @@ fn to_watchlist_dto(list: UserWatchlist) -> WatchlistDto {
     }
 }
 
+async fn load_merged_lists_doc(
+    state: &Arc<AppState>,
+    library: &Library,
+) -> Result<ListsDoc, ApiError> {
+    let mut doc = library.export_lists_doc()?;
+    if let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
+        && let Ok(Some(remote)) = fs.get_json::<ListsDoc>(&format!("users/{uid}/sync/lists")).await
+    {
+        let now = now_ms();
+        let (merged, tomb, changed_vs_remote) = merge_lists(
+            &remote.lists,
+            &remote.deleted,
+            &doc.lists,
+            &tombstones_to_vec(&doc.deleted),
+            now,
+        );
+        let rev = if changed_vs_remote {
+            now.max(remote.revision + 1).max(doc.revision + 1)
+        } else {
+            remote.revision.max(doc.revision)
+        };
+        doc = ListsDoc {
+            lists: merged,
+            deleted: tomb,
+            revision: rev,
+        };
+        let _ = library.apply_lists_doc(doc.clone());
+    }
+    Ok(doc)
+}
+
 async fn persist_lists(
     state: &Arc<AppState>,
     library: &Arc<Library>,
@@ -470,14 +610,15 @@ async fn get_lists(
     State(state): State<Arc<AppState>>,
     Extension(library): Extension<Arc<Library>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut doc = library.export_lists_doc()?;
-    if let (Some(fs), Some(uid)) = (&state.firestore, &library.user_id)
-        && let Ok(Some(remote)) = fs.get_json::<ListsDoc>(&format!("users/{uid}/sync/lists")).await
-        && remote.revision > doc.revision
-    {
-        doc = remote;
-        let _ = library.apply_lists_doc(doc.clone());
-    }
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
+    let doc = load_merged_lists_doc(&state, &library).await?;
     let lists: Vec<WatchlistDto> = doc.lists.into_iter().map(to_watchlist_dto).collect();
     Ok(Json(serde_json::json!({
         "revision": doc.revision,
@@ -503,6 +644,14 @@ async fn create_list(
     if title.is_empty() {
         return Err(ApiError::bad_request("List title is required"));
     }
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
     let id = req
         .id
@@ -511,7 +660,7 @@ async fn create_list(
         .filter(|s| !s.is_empty() && s.len() <= 80)
         .map(str::to_string)
         .unwrap_or_else(|| format!("wl_{}", uuid::Uuid::new_v4().simple()));
-    let mut doc = library.export_lists_doc()?;
+    let mut doc = load_merged_lists_doc(&state, &library).await?;
     let mut items = req.items;
     for item in &mut items {
         if item.added_at_ms == 0 {
@@ -554,8 +703,16 @@ async fn update_list(
     Path(id): Path<String>,
     Json(req): Json<UpdateListRequest>,
 ) -> Result<Json<WatchlistDto>, ApiError> {
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
-    let mut doc = library.export_lists_doc()?;
+    let mut doc = load_merged_lists_doc(&state, &library).await?;
     let list = doc
         .lists
         .iter_mut()
@@ -582,8 +739,16 @@ async fn delete_list(
     Extension(library): Extension<Arc<Library>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
-    let mut doc = library.export_lists_doc()?;
+    let mut doc = load_merged_lists_doc(&state, &library).await?;
     doc.lists.retain(|l| l.id != id);
     doc.deleted.insert(id, now);
     prune_tombstones(&mut doc.deleted, now);
@@ -604,10 +769,18 @@ async fn add_list_item(
     {
         return Err(ApiError::bad_request("provider, subject_id, and title are required"));
     }
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
     item.added_at_ms = now;
     let ik = item.key();
-    let mut doc = library.export_lists_doc()?;
+    let mut doc = load_merged_lists_doc(&state, &library).await?;
     let list = doc
         .lists
         .iter_mut()
@@ -629,9 +802,17 @@ async fn remove_list_item(
     Extension(library): Extension<Arc<Library>>,
     Path((id, provider, subject_id)): Path<(String, String, String)>,
 ) -> Result<Json<WatchlistDto>, ApiError> {
+    let lock_handle = match library.user_id.as_deref() {
+        Some(uid) => Some(state.accounts.sync_lock(uid).await),
+        None => None,
+    };
+    let _guard = match lock_handle.as_ref() {
+        Some(m) => Some(m.lock().await),
+        None => None,
+    };
     let now = now_ms();
     let ik = list_item_key(&provider, &subject_id);
-    let mut doc = library.export_lists_doc()?;
+    let mut doc = load_merged_lists_doc(&state, &library).await?;
     let list = doc
         .lists
         .iter_mut()
