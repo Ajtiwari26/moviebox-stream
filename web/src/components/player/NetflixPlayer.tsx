@@ -1228,6 +1228,12 @@ export function NetflixPlayer({
     [flashBadge],
   );
 
+  const cycleVideoFitMode = useCallback(() => {
+    const next: VideoFitMode =
+      videoFitMode === "auto" ? "fill" : videoFitMode === "fill" ? "fit" : "auto";
+    setExplicitVideoFitMode(next);
+  }, [setExplicitVideoFitMode, videoFitMode]);
+
   const handleQueueDownloadClick = useCallback(
     (stream: StreamOption) => {
       if (!onQueueDownload) return;
@@ -1865,12 +1871,6 @@ export function NetflixPlayer({
     setEpisodesOpen(false);
   }, []);
 
-  const hasQualityOptions =
-    uniqueHeights.length > 0 ||
-    nativeHeight !== null ||
-    streams.length > 0 ||
-    (sessionSourceHeight ?? 0) > 0;
-
   const qualityPanelContent = (
     <QualitySelectorList
       streams={streams}
@@ -2333,34 +2333,44 @@ export function NetflixPlayer({
             </span>
           )}
           {isCompact && (
-            <button
-              type="button"
-              aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-              title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-              onClick={toggleFullscreen}
-              className="flex h-10 w-10 items-center justify-center rounded-full text-white/95 drop-shadow transition-transform active:scale-90 hover:bg-white/10"
-            >
-              {isFullscreen ? (
-                <Minimize className="h-5 w-5 stroke-[1.8]" />
-              ) : (
-                <Maximize className="h-5 w-5 stroke-[1.8]" />
-              )}
-            </button>
-          )}
-          {isCompact && hasQualityOptions && (
-            <button
-              type="button"
-              aria-label={`Quality settings (${qualityButtonLabel})`}
-              onClick={() => {
-                setQualityMenuOpen((p) => !p);
-                setSpeedMenuOpen(false);
-                setAudioMenuOpen(false);
-                setEpisodesOpen(false);
-              }}
-              className="flex h-10 w-10 items-center justify-center rounded-full text-white/95 drop-shadow transition-transform active:scale-90 hover:bg-white/10"
-            >
-              <SlidersHorizontal className="h-5 w-5 stroke-[1.8]" />
-            </button>
+            <>
+              <button
+                type="button"
+                aria-label={`Screen Fit: ${videoFitLabel(videoFitMode)}`}
+                title={`Screen Fit: ${videoFitLabel(videoFitMode)} (tap to switch Smart / Fill / Fit)`}
+                onClick={cycleVideoFitMode}
+                className="flex h-10 w-10 items-center justify-center rounded-full text-white/95 drop-shadow transition-transform active:scale-90 hover:bg-white/10"
+              >
+                <Scan className="h-5 w-5 stroke-[1.8]" />
+              </button>
+              <button
+                type="button"
+                aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                onClick={toggleFullscreen}
+                className="flex h-10 w-10 items-center justify-center rounded-full text-white/95 drop-shadow transition-transform active:scale-90 hover:bg-white/10"
+              >
+                {isFullscreen ? (
+                  <Minimize className="h-5 w-5 stroke-[1.8]" />
+                ) : (
+                  <Maximize className="h-5 w-5 stroke-[1.8]" />
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label={`Quality & settings (${qualityButtonLabel})`}
+                title={`Quality & settings (${qualityButtonLabel})`}
+                onClick={() => {
+                  setQualityMenuOpen((p) => !p);
+                  setSpeedMenuOpen(false);
+                  setAudioMenuOpen(false);
+                  setEpisodesOpen(false);
+                }}
+                className="flex h-10 w-10 items-center justify-center rounded-full text-white/95 drop-shadow transition-transform active:scale-90 hover:bg-white/10"
+              >
+                <SlidersHorizontal className="h-5 w-5 stroke-[1.8]" />
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -2755,24 +2765,37 @@ export function NetflixPlayer({
                 <Subtitles className="h-5 w-5 stroke-[1.7]" />
               </button>
 
-              {hasQualityOptions && (
-                <button
-                  type="button"
-                  aria-label={`Quality & Settings (${qualityButtonLabel})`}
-                  title={`Quality (${qualityButtonLabel})`}
-                  onClick={() => {
-                    setQualityMenuOpen((p) => !p);
-                    setSpeedMenuOpen(false);
-                    setAudioMenuOpen(false);
-                    setEpisodesOpen(false);
-                  }}
-                  className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
-                    qualityMenuOpen ? "bg-white/15 text-white" : "text-white/90 hover:bg-white/10 hover:text-white"
-                  }`}
-                >
-                  <Settings className="h-5 w-5 stroke-[1.7]" />
-                </button>
-              )}
+              <button
+                type="button"
+                aria-label={`Quality & Settings (${qualityButtonLabel})`}
+                title={`Quality, Screen Fit, Sources & Download (${qualityButtonLabel})`}
+                onClick={() => {
+                  setQualityMenuOpen((p) => !p);
+                  setSpeedMenuOpen(false);
+                  setAudioMenuOpen(false);
+                  setEpisodesOpen(false);
+                }}
+                className={`flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
+                  qualityMenuOpen ? "bg-white/15 text-white" : "text-white/90 hover:bg-white/10 hover:text-white"
+                }`}
+              >
+                <Settings className="h-5 w-5 stroke-[1.7]" />
+              </button>
+
+              <button
+                type="button"
+                aria-label={`Screen Fit: ${videoFitLabel(videoFitMode)}`}
+                title={`Screen Fit: ${videoFitLabel(videoFitMode)} (Smart / Fill / Fit)`}
+                onClick={cycleVideoFitMode}
+                className={`flex h-9 items-center gap-1 rounded-full px-2 font-mono-tech text-xs font-medium transition-colors ${
+                  videoFitMode === "fill" || videoTransformScale > 1.01
+                    ? "bg-white/15 text-white"
+                    : "text-white/90 hover:bg-white/10 hover:text-white"
+                }`}
+              >
+                <Scan className="h-[18px] w-[18px] stroke-[1.7]" />
+                <span className="hidden lg:inline">{videoFitLabel(videoFitMode)}</span>
+              </button>
 
               <button
                 type="button"
