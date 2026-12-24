@@ -4,19 +4,45 @@ import type { StreamOption } from "../../types/api";
 import { formatBytes } from "../../utils/format";
 
 interface QualitySelectorListProps {
-  streams: StreamOption[];
+  streams?: StreamOption[];
   activeReleaseKey?: string | null;
   switchingStream?: boolean;
   onSelectStream?: (stream: StreamOption) => void;
   uniqueHeights: number[];
-  variantTracks: shaka.extern.Track[];
-  abrEnabled: boolean;
+  variantTracks?: shaka.extern.Track[];
   selectedHeight: number | null;
   activeAbrHeight: number | null;
   nativeHeight: number | null;
+  sessionSourceHeight?: number | null;
+  sessionQualityMode?: string | null;
+  isHlsTranscode?: boolean;
   onSelectAutoAbr: () => void;
   onSelectAbrHeight: (height: number) => void;
-  compact?: boolean;
+  onSelectQualityMode?: (mode: "adaptive" | "original", ceilingHeight: number | null) => void;
+}
+
+export function getDisplayTierHeight(height: number, tracks: shaka.extern.Track[] = []): number {
+  const maxWidth = tracks
+    .filter((t) => t.height === height && typeof t.width === "number")
+    .reduce((acc, t) => Math.max(acc, t.width ?? 0), 0);
+  if (maxWidth >= 3200 || height >= 1800) return 2160;
+  if (maxWidth >= 1600 || height >= 900) return 1080;
+  if (maxWidth >= 1000 || height >= 600) return 720;
+  if (maxWidth >= 760 || height >= 420) return 480;
+  if (maxWidth >= 500 || height >= 300) return 360;
+  return height;
+}
+
+function formatTierLabel(tier: number): string {
+  return tier >= 2160 ? "2160p (4K)" : `${tier}p`;
+}
+
+function formatMbps(tracks: shaka.extern.Track[], height: number): string | null {
+  const maxBps = tracks
+    .filter((t) => t.height === height && typeof t.bandwidth === "number")
+    .reduce((acc, t) => Math.max(acc, t.bandwidth ?? 0), 0);
+  if (maxBps <= 0) return null;
+  return `${(maxBps / 1_000_000).toFixed(1)} Mbps`;
 }
 
 function formatStreamDetails(s: StreamOption): string {
@@ -37,174 +63,190 @@ function formatStreamDetails(s: StreamOption): string {
   return parts.join(" · ");
 }
 
-function formatMbps(tracks: shaka.extern.Track[], height: number): string | null {
-  const matching = tracks.filter((t) => t.height === height && typeof t.bandwidth === "number");
-  if (matching.length === 0) return null;
-  const maxBps = Math.max(...matching.map((t) => t.bandwidth ?? 0));
-  if (maxBps <= 0) return null;
-  return `${(maxBps / 1_000_000).toFixed(1)} Mbps`;
-}
-
 export function QualitySelectorList({
-  streams,
+  streams = [],
   activeReleaseKey,
   switchingStream = false,
   onSelectStream,
   uniqueHeights,
-  variantTracks,
-  abrEnabled,
+  variantTracks = [],
   selectedHeight,
   activeAbrHeight,
   nativeHeight,
+  sessionSourceHeight,
+  sessionQualityMode,
+  isHlsTranscode = false,
   onSelectAutoAbr,
   onSelectAbrHeight,
-  compact = false,
+  onSelectQualityMode,
 }: QualitySelectorListProps) {
-  const hasAbr = uniqueHeights.length > 0;
-  const isSingleHeight = uniqueHeights.length === 1;
-  const hasStreams = streams.length > 0;
-  const listMaxHeight = compact ? "max-h-36" : "max-h-64";
+  const playingRaw = nativeHeight ?? activeAbrHeight;
+  const playingTier = playingRaw ? getDisplayTierHeight(playingRaw, variantTracks) : null;
+  const has4kRung = uniqueHeights.some((h) => getDisplayTierHeight(h, variantTracks) >= 2160);
+  const canSwitchTo4kOriginal =
+    Boolean(onSelectQualityMode) &&
+    isHlsTranscode &&
+    (sessionSourceHeight ?? 0) >= 2160 &&
+    sessionQualityMode !== "original" &&
+    !has4kRung;
+  const isOriginalHlsLocked =
+    Boolean(onSelectQualityMode) &&
+    isHlsTranscode &&
+    sessionQualityMode === "original" &&
+    (sessionSourceHeight ?? 0) >= 720 &&
+    uniqueHeights.length <= 1;
+  const canSwitchToAdaptive = isOriginalHlsLocked;
 
   return (
     <div className="space-y-3">
-      {hasAbr && (
-        <div>
-          <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
-            <span className="flex items-center gap-1.5">
-              <Film className="h-3.5 w-3.5 text-[#E50914]" />
-              {isSingleHeight
-                ? "Stream Resolution"
-                : `Adaptive Bitrate (${uniqueHeights.length})`}
-            </span>
-          </div>
-          <div className={`${listMaxHeight} space-y-1 overflow-y-auto pr-0.5`}>
-            {isSingleHeight ? (
-              (() => {
-                const h = uniqueHeights[0];
-                const mbps = formatMbps(variantTracks, h);
+      <div>
+        <h2 className="mb-2 px-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+          Video quality
+        </h2>
+        {uniqueHeights.length > 1 || canSwitchTo4kOriginal || canSwitchToAdaptive ? (
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              disabled={switchingStream}
+              aria-pressed={!isOriginalHlsLocked && selectedHeight === null}
+              onClick={() => {
+                if (canSwitchToAdaptive && onSelectQualityMode) {
+                  onSelectQualityMode("adaptive", null);
+                } else {
+                  onSelectAutoAbr();
+                }
+              }}
+              className="flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-left text-sm hover:bg-white/10 disabled:opacity-50 aria-pressed:bg-white/15"
+            >
+              <span>Auto</span>
+              {!isOriginalHlsLocked && selectedHeight === null && (
+                <Check className="h-4 w-4 shrink-0 text-red-500" />
+              )}
+            </button>
+
+            {canSwitchTo4kOriginal && (
+              <button
+                type="button"
+                disabled={switchingStream}
+                aria-pressed={false}
+                onClick={() => onSelectQualityMode?.("original", null)}
+                className="flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-left text-sm hover:bg-white/10 disabled:opacity-50"
+              >
+                <span>
+                  2160p (4K)
+                  <span className="ml-1.5 text-[11px] text-zinc-400">Original</span>
+                </span>
+              </button>
+            )}
+
+            {isOriginalHlsLocked && (
+              <button
+                type="button"
+                disabled={switchingStream}
+                aria-pressed
+                onClick={() => onSelectQualityMode?.("original", null)}
+                className="flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-left text-sm hover:bg-white/10 disabled:opacity-50 aria-pressed:bg-white/15"
+              >
+                <span>
+                  {formatTierLabel(sessionSourceHeight ?? playingTier ?? 2160)}
+                  <span className="ml-1.5 text-[11px] text-zinc-400">Original</span>
+                </span>
+                <Check className="h-4 w-4 shrink-0 text-red-500" />
+              </button>
+            )}
+
+            {uniqueHeights.length > 1 &&
+              uniqueHeights.map((height) => {
+                const tier = getDisplayTierHeight(height, variantTracks);
+                const mbps = formatMbps(variantTracks, height);
+                const active = !isOriginalHlsLocked && selectedHeight === height;
                 return (
                   <button
+                    key={height}
                     type="button"
-                    onClick={onSelectAutoAbr}
-                    className="flex w-full items-center justify-between rounded-lg bg-[#E50914] px-3 py-1.5 text-left text-xs font-medium text-white transition-colors"
+                    disabled={switchingStream}
+                    aria-pressed={active}
+                    onClick={() => onSelectAbrHeight(height)}
+                    className="flex min-h-10 w-full items-center justify-between rounded-lg px-3 text-left text-sm hover:bg-white/10 disabled:opacity-50 aria-pressed:bg-white/15"
                   >
                     <span>
-                      <span className="font-mono-tech font-semibold">Source · {h}p</span>
+                      Up to {formatTierLabel(tier)}
                       {mbps && (
-                        <span className="ml-2 font-mono-tech text-[10px] opacity-80">{mbps}</span>
+                        <span className="ml-1.5 font-mono-tech text-[10px] text-zinc-400">
+                          {mbps}
+                        </span>
                       )}
                     </span>
-                    <Check className="h-3.5 w-3.5 shrink-0" />
+                    {active && <Check className="h-4 w-4 shrink-0 text-red-500" />}
                   </button>
                 );
-              })()
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onSelectAutoAbr}
-                  className={`flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
-                    abrEnabled
-                      ? "bg-[#E50914] text-white"
-                      : "bg-white/5 text-[#D4D4D8] hover:bg-white/10"
-                  }`}
-                >
-                  <span>
-                    Auto (Adaptive)
-                    {abrEnabled && activeAbrHeight ? (
-                      <span className="ml-1.5 font-mono-tech text-[10px] opacity-80">
-                        {activeAbrHeight}p
-                      </span>
-                    ) : null}
-                  </span>
-                  {abrEnabled && <Check className="h-3.5 w-3.5 shrink-0" />}
-                </button>
-
-                {uniqueHeights.map((h) => {
-                  const isSelected = !abrEnabled && selectedHeight === h;
-                  const mbps = formatMbps(variantTracks, h);
-                  return (
-                    <button
-                      key={h}
-                      type="button"
-                      onClick={() => onSelectAbrHeight(h)}
-                      className={`flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs font-medium transition-colors ${
-                        isSelected
-                          ? "bg-[#E50914] text-white"
-                          : "bg-white/5 text-[#D4D4D8] hover:bg-white/10"
-                      }`}
-                    >
-                      <span>
-                        <span className="font-mono-tech font-semibold">{h}p</span>
-                        {mbps && (
-                          <span className="ml-2 font-mono-tech text-[10px] opacity-75">{mbps}</span>
-                        )}
-                      </span>
-                      {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
-                    </button>
-                  );
-                })}
-              </>
-            )}
+              })}
+            <p className="px-2 pt-1.5 text-[11px] text-zinc-400">
+              {playingTier ? `Playing at ${formatTierLabel(playingTier)}. ` : ""}
+              {isOriginalHlsLocked
+                ? "Direct original quality."
+                : "Quality adapts to your connection."}
+            </p>
           </div>
-        </div>
-      )}
+        ) : (
+          <p className="px-2 text-sm text-zinc-300">
+            {playingTier
+              ? formatTierLabel(playingTier)
+              : sessionSourceHeight
+                ? formatTierLabel(sessionSourceHeight)
+                : "Default quality"}
+          </p>
+        )}
+      </div>
 
-      {hasStreams && (
-        <div>
-          <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
+      {streams.length > 0 && onSelectStream && (
+        <div className="border-t border-white/10 pt-2.5">
+          <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
             <span className="flex items-center gap-1.5">
               <Film className="h-3.5 w-3.5 text-[#E50914]" />
-              {hasAbr
-                ? `Video Sources (${streams.length})`
-                : `Video Quality (${streams.length})`}
+              Video sources ({streams.length})
             </span>
             {switchingStream && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E50914]" />}
           </div>
-          <div className={`${listMaxHeight} space-y-1 overflow-y-auto pr-0.5`}>
-            {streams.map((s) => {
-              const isActive = s.release_key === activeReleaseKey;
-              const meta = formatStreamDetails(s);
+          <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+            {streams.map((stream) => {
+              const isActive = Boolean(activeReleaseKey && stream.release_key === activeReleaseKey);
+              const detail = formatStreamDetails(stream);
               return (
                 <button
-                  key={s.release_key}
+                  key={stream.release_key}
                   type="button"
-                  disabled={switchingStream || !onSelectStream}
-                  onClick={() => onSelectStream?.(s)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs transition-colors ${
+                  disabled={switchingStream}
+                  aria-pressed={isActive}
+                  onClick={() => {
+                    if (!isActive) onSelectStream(stream);
+                  }}
+                  className={`flex min-h-10 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors disabled:opacity-50 ${
                     isActive
-                      ? "bg-[#E50914] text-white"
-                      : "bg-white/5 text-[#D4D4D8] hover:bg-white/10 disabled:opacity-50"
+                      ? "bg-[#E50914]/20 text-white ring-1 ring-[#E50914]/60"
+                      : "bg-white/5 text-zinc-200 hover:bg-white/10"
                   }`}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono-tech font-bold">{s.quality}</span>
-                      {meta && (
-                        <span
-                          className={`truncate font-mono-tech text-[10px] ${
-                            isActive ? "text-white/85" : "text-[#A1A1AA]"
-                          }`}
-                        >
-                          {meta}
-                        </span>
-                      )}
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded bg-[#E50914] px-1.5 py-0.5 font-mono-tech text-[10px] font-bold text-white">
+                        {stream.quality}
+                      </span>
+                      <span className="truncate font-medium text-white">
+                        {stream.language || stream.source_label}
+                      </span>
                     </div>
+                    {detail && (
+                      <p className="mt-0.5 truncate font-mono-tech text-[10px] text-zinc-400">
+                        {detail}
+                      </p>
+                    )}
                   </div>
-                  {isActive && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-[#E50914]" />}
                 </button>
               );
             })}
           </div>
-        </div>
-      )}
-
-      {!hasAbr && !hasStreams && (
-        <div className="rounded-lg bg-white/5 px-3 py-2 text-xs text-[#A1A1AA]">
-          Active Stream:{" "}
-          <span className="font-mono-tech font-semibold text-white">
-            {nativeHeight ? `${nativeHeight}p` : "Original Quality"}
-          </span>
         </div>
       )}
     </div>

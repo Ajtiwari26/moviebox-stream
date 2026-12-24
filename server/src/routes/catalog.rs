@@ -14,7 +14,7 @@ use moviebox_tui::providers::models::{CatalogItem, MediaDetails, ProviderKind};
 use moviebox_tui::providers::{ReleaseProvider, tv::M3UParser};
 
 use crate::relay::{extract_host_authority, make_relay_key, to_relay_url};
-use crate::state::{ApiError, AppState, RegisteredRelease, RelayEntry, SubtitleEntry, TvChannelEntry};
+use crate::state::{ApiError, AppState, Library, RegisteredRelease, RelayEntry, SubtitleEntry, TvChannelEntry};
 
 static MEDIA_TOOLS_AVAILABLE: tokio::sync::OnceCell<(bool, bool)> =
     tokio::sync::OnceCell::const_new();
@@ -264,9 +264,12 @@ fn rank_by_preset(
         .collect()
 }
 
-async fn home(State(state): State<Arc<AppState>>) -> Json<HomeResponse> {
+async fn home(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(library): axum::Extension<Arc<Library>>,
+) -> Json<HomeResponse> {
     let continue_watching: Vec<CatalogCardDto> = {
-        let guard = state.history.lock().ok();
+        let guard = library.history.lock().ok();
         guard
             .map(|h| {
                 let mut rows: Vec<_> = h
@@ -524,6 +527,7 @@ pub struct ResumeHint {
 }
 
 async fn title_details(
+    axum::Extension(library): axum::Extension<Arc<Library>>,
     State(state): State<Arc<AppState>>,
     Path((provider_str, id)): Path<(String, String)>,
 ) -> Result<Json<TitleDetailsResponse>, ApiError> {
@@ -552,13 +556,13 @@ async fn title_details(
         release_year: year,
     };
 
-    let is_favorite = state
+    let is_favorite = library
         .favorites
         .lock()
         .map(|f| f.is_favorite(&ident))
         .unwrap_or(false);
 
-    let resume = state.history.lock().ok().and_then(|h| {
+    let resume = library.history.lock().ok().and_then(|h| {
         h.recent
             .iter()
             .find(|item| item.identity().matches(&ident))

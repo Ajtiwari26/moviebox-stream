@@ -121,8 +121,8 @@ async fn live_tv_playlist_and_relay_rewrite_plus_ffmpeg_hls_seek() {
     let ffmpeg_gen = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error"])
         .args(["-f", "lavfi", "-i", "testsrc=duration=4:size=320x180:rate=24"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=4"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=660:duration=4"])
+        .args(["-f", "lavfi", "-i", "anullsrc=d=4"])
+        .args(["-f", "lavfi", "-i", "anullsrc=d=4"])
         .arg("-i")
         .arg(&srt_path)
         .args([
@@ -263,7 +263,7 @@ async fn live_tv_playlist_and_relay_rewrite_plus_ffmpeg_hls_seek() {
             .method("POST")
             .uri("/api/play/prepare")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "release_key": "mkv-rel-1" }).to_string()))
+            .body(Body::from(json!({ "release_key": "mkv-rel-1", "start_secs": 2.0 }).to_string()))
             .unwrap(),
     )
     .await;
@@ -300,8 +300,39 @@ async fn live_tv_playlist_and_relay_rewrite_plus_ffmpeg_hls_seek() {
     .unwrap();
     assert!(vtt_txt.contains("Dual audio web subtitle"));
 
-    // Seek HLS session and clean up
+    assert!(master_txt.contains("stream_v360.m3u8"));
+    assert!(!master_txt.contains("stream_v720.m3u8"));
+    assert_eq!(prep_mkv["processing_mode"], "transcode");
+    assert_eq!(prep_mkv["source_height"], 360);
+    // Seeking before the generated range must restart even if the encode already finished.
     let (status, seek_resp) = send_json(
+        &app2,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/player/{sid}/seek"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "seconds": 0.1 }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "seek_resp: {seek_resp}");
+    assert_eq!(seek_resp["generation"], 2);
+    assert!(seek_resp["master_url"].as_str().unwrap().contains("/g2/master.m3u8"));
+    assert_eq!(seek_resp["start_offset_secs"], 0.1);
+    // Even after FFmpeg has exited, a finished EVENT playlist is seekable.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (_, player) = send_json(
+                &app2,
+                Request::builder().uri(format!("/api/player/{sid}/status")).body(Body::empty()).unwrap(),
+            ).await;
+            if player["finished"] == true && player["child_exited"] == true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.expect("fixture should finish encoding");
+    let (status, local) = send_json(
         &app2,
         Request::builder()
             .method("POST")
@@ -311,10 +342,9 @@ async fn live_tv_playlist_and_relay_rewrite_plus_ffmpeg_hls_seek() {
             .unwrap(),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "seek_resp: {seek_resp}");
-    assert_eq!(seek_resp["generation"], 2);
-    assert!(seek_resp["master_url"].as_str().unwrap().contains("/g2/master.m3u8"));
-    assert!(seek_resp["start_offset_secs"].as_f64().unwrap() >= 0.0);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(local["action"], "local");
+    assert_eq!(local["generation"], 2);
 
     let (status, _) = send_json(
         &app2,
@@ -553,7 +583,7 @@ async fn hls_startup_failure_fails_over_cleanly_without_404_master() {
     let fixture_status = tokio::process::Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error"])
         .args(["-f", "lavfi", "-i", "testsrc=duration=2:size=320x180:rate=24"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .args(["-f", "lavfi", "-i", "anullsrc=d=2"])
         .args(["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"])
         .arg(&good_mkv)
         .status()
@@ -792,6 +822,212 @@ async fn ssrf_and_api_token_auth_guards() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+}
+
+#[tokio::test]
+async fn vod_1080p_and_2160p_adaptive_and_original_copy_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mkv_1080 = tmp.path().join("sample_1080p.mkv");
+    let mkv_2160 = tmp.path().join("sample_2160p.mkv");
+
+    let gen_1080 = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error"])
+        .args(["-f", "lavfi", "-i", "testsrc=duration=2:size=1920x1080:rate=24"])
+        .args(["-f", "lavfi", "-i", "anullsrc=d=2"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&mkv_1080)
+        .status()
+        .unwrap();
+    assert!(gen_1080.success(), "1080p fixture failed");
+
+    let gen_2160 = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error"])
+        .args(["-f", "lavfi", "-i", "color=c=black:size=3840x2160:duration=2:rate=24"])
+        .args(["-f", "lavfi", "-i", "anullsrc=d=2"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&mkv_2160)
+        .status()
+        .unwrap();
+    assert!(gen_2160.success(), "2160p fixture failed");
+
+    let state = AppState::new_with_options(StoragePaths::in_root(tmp.path()), true, None);
+    state
+        .release_registry
+        .register(moviebox_stream_server::state::RegisteredRelease {
+            key: "rel-1080".to_string(),
+            subject_id: "sub-hd".to_string(),
+            title: "HD Test".to_string(),
+            season: 0,
+            episode: 0,
+            release: moviebox_tui::models::Release {
+                provider: moviebox_tui::models::ProviderKind::Dramachi,
+                filename: "HD.Test.1080p.mkv".to_string(),
+                quality: Some("1080p".to_string()),
+                codec: Some("H.264".to_string()),
+                language: Some("English".to_string()),
+                size_bytes: Some(1000),
+                season: None,
+                episode: None,
+                mirrors: vec![moviebox_tui::models::SourceMirror {
+                    label: "Local1080".to_string(),
+                    resolver_url: mkv_1080.to_string_lossy().to_string(),
+                    headers: vec![],
+                    direct_file: true,
+                }],
+                resource_id: None,
+            },
+        })
+        .await;
+    state
+        .release_registry
+        .register(moviebox_stream_server::state::RegisteredRelease {
+            key: "rel-2160".to_string(),
+            subject_id: "sub-uhd".to_string(),
+            title: "UHD Test".to_string(),
+            season: 0,
+            episode: 0,
+            release: moviebox_tui::models::Release {
+                provider: moviebox_tui::models::ProviderKind::Dramachi,
+                filename: "UHD.Test.2160p.mkv".to_string(),
+                quality: Some("2160p".to_string()),
+                codec: Some("H.264".to_string()),
+                language: Some("English".to_string()),
+                size_bytes: Some(2000),
+                season: None,
+                episode: None,
+                mirrors: vec![moviebox_tui::models::SourceMirror {
+                    label: "Local2160".to_string(),
+                    resolver_url: mkv_2160.to_string_lossy().to_string(),
+                    headers: vec![],
+                    direct_file: true,
+                }],
+                resource_id: None,
+            },
+        })
+        .await;
+
+    let app = build_app(state, None);
+
+    // 1080p adaptive must include 360p, 720p, and 1080p renditions.
+    let (status, prep_1080) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/play/prepare")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "release_key": "rel-1080" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "1080 adaptive failed: {prep_1080}");
+    assert_eq!(prep_1080["source_height"], 1080);
+    assert_eq!(prep_1080["hls_heights"], json!([360, 720, 1080]));
+    assert_eq!(prep_1080["quality_mode"], "adaptive");
+    let master_1080 = String::from_utf8(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(prep_1080["play_url"].as_str().unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(master_1080.contains("stream_v360.m3u8"), "master: {master_1080}");
+    assert!(master_1080.contains("stream_v720.m3u8"), "master: {master_1080}");
+    assert!(master_1080.contains("stream_v1080.m3u8"), "master: {master_1080}");
+    assert!(master_1080.contains("RESOLUTION=1920x1080"), "master: {master_1080}");
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/player/{}", prep_1080["session_id"].as_str().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+    // 2160p adaptive keeps default encode <= 1080p while advertising source_height=2160.
+    let (status, prep_2160_auto) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/play/prepare")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "release_key": "rel-2160" }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "2160 adaptive failed: {prep_2160_auto}");
+    assert_eq!(prep_2160_auto["source_height"], 2160);
+    assert_eq!(prep_2160_auto["hls_heights"], json!([360, 720, 1080]));
+    assert_eq!(prep_2160_auto["quality_mode"], "adaptive");
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/player/{}", prep_2160_auto["session_id"].as_str().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+    // Explicit original quality delivers true 2160p via H.264 stream-copy.
+    let (status, prep_2160_orig) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/play/prepare")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "release_key": "rel-2160", "quality_mode": "original" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "2160 original failed: {prep_2160_orig}");
+    assert_eq!(prep_2160_orig["source_height"], 2160);
+    assert_eq!(prep_2160_orig["hls_heights"], json!([2160]));
+    assert_eq!(prep_2160_orig["quality_mode"], "original");
+    assert_eq!(prep_2160_orig["processing_mode"], "copy");
+    let master_2160 = String::from_utf8(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(prep_2160_orig["play_url"].as_str().unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(master_2160.contains("RESOLUTION=3840x2160"), "master: {master_2160}");
+    let _ = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/player/{}", prep_2160_orig["session_id"].as_str().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
 }
 
 trait StatusResponseExt {

@@ -14,13 +14,13 @@ use moviebox_tui::history::WatchHistoryItem;
 use moviebox_tui::providers::models::{ProviderKind, ResolutionIntent};
 
 use crate::ffmpeg::{
-    active_generation, active_hls_dir, create_or_restart_session, hls_gen_dir,
-    is_transcode_container, kill_session, master_url_for, needs_ffmpeg_hls, probe_media,
-    seek_session, session_generated_until_secs,
+    active_generation, active_hls_dir, create_or_restart_session, effective_source_tier_opt,
+    hls_gen_dir, is_transcode_container, kill_session, master_url_for, needs_ffmpeg_hls,
+    probe_media, seek_session, session_generated_until_secs,
 };
 use crate::relay::{extract_host_authority, make_relay_key, to_relay_url};
 use crate::routes::catalog::{StreamOptionDto, SubtitleOptionDto, load_streams_cached, parse_provider};
-use crate::state::{ApiError, AppState, SubtitleEntry};
+use crate::state::{ApiError, AppState, Library, SubtitleEntry};
 use crate::thumbs::{ThumbJobSpec, register_thumb_source, start_progressive_thumb_job};
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -51,6 +51,8 @@ pub struct PreparePlayRequest {
     #[serde(alias = "resume_seconds")]
     pub start_secs: Option<f64>,
     pub preferred_stream_filename: Option<String>,
+    #[serde(default)]
+    pub quality_mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -72,6 +74,9 @@ pub struct PreparePlayResponse {
     pub resume_position_secs: Option<f64>,
     pub generation: Option<u64>,
     pub processing_mode: Option<&'static str>,
+    pub source_height: Option<u32>,
+    pub hls_heights: Vec<u32>,
+    pub quality_mode: &'static str,
     pub audio_tracks: Vec<AudioTrackDto>,
     pub embedded_subtitles: Vec<SubtitleOptionDto>,
     pub thumb_job_id: Option<String>,
@@ -91,42 +96,68 @@ struct ResolvedPlayTarget {
     active_release_key: Option<String>,
     fallback_notice: Option<String>,
     is_local_file: bool,
+    init_timeout: std::time::Duration,
 }
 
-fn select_preferred_stream_index(
-    streams: &[StreamOptionDto],
-    preferred_filename: Option<&str>,
-) -> usize {
-    if let Some(pref) = preferred_filename
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(idx) = streams
-            .iter()
-            .position(|s| s.filename.eq_ignore_ascii_case(pref))
-        {
-            return idx;
-        }
-        let pref_lower = pref.to_ascii_lowercase();
-        if let Some(idx) = streams
-            .iter()
-            .position(|s| s.filename.to_ascii_lowercase().contains(&pref_lower))
-        {
-            return idx;
-        }
-    }
-    streams
-        .iter()
-        .position(|s| !s.is_preview_sample)
-        .unwrap_or(0)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedFourKResolve {
+    ok: bool,
+    url: Option<String>,
+    headers: Vec<(String, String)>,
+    source_label: String,
+    max_height: Option<u64>,
+    error: Option<String>,
+}
+
+const FOURK_POSITIVE_CACHE_TTL_SECS: u64 = 300;
+const FOURK_NEGATIVE_CACHE_TTL_SECS: u64 = 180;
+const FOURK_HEDGE_DELAY_MS: u64 = 250;
+const FOURK_HEDGE_WIDTH: usize = 4;
+
+fn fourk_resolve_cache_key(rel: &moviebox_tui::models::Release) -> String {
+    let first_mirror = rel
+        .mirrors
+        .first()
+        .map(|m| m.resolver_url.as_str())
+        .unwrap_or("");
+    format!(
+        "4k_resolve:{}",
+        crate::cache::md5_hex(&format!("{}|{first_mirror}", rel.filename))
+    )
+}
+
+// Use a source close to the top output rendition. Decoding a 4K remux to
+// produce 720p is expensive on both the origin connection and the encoder.
+fn source_rank(s: &StreamOptionDto) -> (bool, u8, u64, bool, u64) {
+    let label = s.quality.to_ascii_lowercase();
+    let height = if label.contains("4k") || label.contains("uhd") {
+        2160
+    } else {
+        label.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse::<u64>().ok()).find(|n| *n >= 144).unwrap_or(0)
+    };
+    let tier = match height {
+        720..=1080 => 0,
+        1..720 => 1,
+        0 => 2,
+        _ => 3,
+    };
+    let codec = format!("{} {}", s.codec.as_deref().unwrap_or(""), s.filename).to_ascii_lowercase();
+    let avc = ["h.264", "h264", "x264", "avc"].iter().any(|c| codec.contains(c));
+    (s.is_preview_sample, tier, height.abs_diff(720), !avc, s.size_bytes.unwrap_or(u64::MAX))
 }
 
 async fn prepare_play(
+    axum::Extension(library): axum::Extension<Arc<Library>>,
     State(state): State<Arc<AppState>>,
     Json(req): Json<PreparePlayRequest>,
 ) -> Result<Json<PreparePlayResponse>, ApiError> {
+    let prepare_started = std::time::Instant::now();
+    if library.viewer && req.download_id.is_some() {
+        return Err(ApiError::forbidden("Downloads require administrator access"));
+    }
     if let Some(target) = resolve_direct_non_release_target(&state, &req).await? {
-        return prepare_from_target(&state, &req, target).await.map(Json);
+        return prepare_from_target(&state, &library, &req, target).await.map(Json);
     }
 
     let (primary_key, discovered_keys) = if let Some(key) = req
@@ -164,7 +195,7 @@ async fn prepare_play(
             .is_series
             .or_else(|| (season > 0 || episode > 0).then_some(true));
         let preferred_filename = req.preferred_stream_filename.clone().or_else(|| {
-            state.history.lock().ok().and_then(|h| {
+            library.history.lock().ok().and_then(|h| {
                 h.get_item(
                     provider.cache_key(),
                     subject_id,
@@ -192,8 +223,14 @@ async fn prepare_play(
             ));
         }
 
-        let chosen_idx =
-            select_preferred_stream_index(&loaded.streams, preferred_filename.as_deref());
+        let mut loaded = loaded;
+        loaded.streams.sort_by_key(source_rank);
+        let chosen_idx = preferred_filename.as_deref()
+            .filter(|name| !name.is_empty())
+            .and_then(|name| loaded.streams.iter().position(|s| {
+                !s.is_preview_sample && s.filename.eq_ignore_ascii_case(name)
+            }))
+            .unwrap_or(0);
         let primary = loaded.streams[chosen_idx].release_key.clone();
         let extras = loaded
             .streams
@@ -273,38 +310,191 @@ async fn prepare_play(
     let mut timeout_fallback: Option<ResolvedPlayTarget> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(55);
 
-    'candidates: for (cand_idx, rel_key) in candidate_keys.iter().take(10).enumerate() {
-        if std::time::Instant::now() >= deadline {
-            last_err_msg = "Timed out trying playback mirrors (55s budget exceeded)".to_string();
-            break;
+    let mut registered_candidates = Vec::new();
+    for (cand_idx, rel_key) in candidate_keys.iter().take(10).enumerate() {
+        if let Some(registered) = state.release_registry.get(rel_key).await {
+            if cand_idx == 0 {
+                primary_found = true;
+            }
+            registered_candidates.push((cand_idx, rel_key.clone(), registered));
         }
-        let Some(registered) = state.release_registry.get(rel_key).await else {
-            continue;
-        };
-        if cand_idx == 0 {
-            primary_found = true;
-        }
-        let rel = &registered.release;
-        let seed = (
-            req.provider
-                .clone()
-                .unwrap_or_else(|| rel.provider.cache_key().to_string()),
-            req.subject_id
-                .clone()
-                .unwrap_or_else(|| registered.subject_id.clone()),
-            req.title
-                .clone()
-                .unwrap_or_else(|| registered.title.clone()),
-        );
+    }
 
-        if rel.provider == ProviderKind::FourKHdHub {
-            let client = state
-                .service
-                .fourk_client
-                .as_ref()
-                .ok_or_else(|| ApiError::upstream("4KHDHub unavailable"))?;
-            match client.resolve_release(rel, ResolutionIntent::Playback).await {
+    let has_backup_candidates = registered_candidates.len() > 1;
+    let fallback_init_timeout = if has_backup_candidates {
+        std::time::Duration::from_secs(20)
+    } else {
+        std::time::Duration::from_secs(45)
+    };
+
+    // Fast hedged parallel path when candidates are 4KHDHub releases.
+    let all_fourk = !registered_candidates.is_empty()
+        && registered_candidates
+            .iter()
+            .all(|(_, _, r)| r.release.provider == ProviderKind::FourKHdHub);
+    if all_fourk {
+        let client = state
+            .service
+            .fourk_client
+            .as_ref()
+            .ok_or_else(|| ApiError::upstream("4KHDHub unavailable"))?
+            .clone();
+
+        // Check L1/L2 cache first: serve cached healthy targets immediately and skip dead tombstones.
+        let mut cached_healthy = Vec::new();
+        let mut to_resolve = Vec::new();
+        let mut tombstoned = Vec::new();
+        for (cand_idx, rel_key, reg) in registered_candidates.iter() {
+            let ck = fourk_resolve_cache_key(&reg.release);
+            match state.cache.get_json::<CachedFourKResolve>(&ck).await {
+                Some(entry) if entry.ok => {
+                    if let Some(url) = entry.url {
+                        cached_healthy.push((*cand_idx, rel_key.clone(), reg.clone(), ck, url, entry.headers, entry.source_label, entry.max_height));
+                    } else {
+                        to_resolve.push((*cand_idx, rel_key.clone(), reg.clone(), ck));
+                    }
+                }
+                Some(entry) => {
+                    if let Some(err) = entry.error {
+                        last_err_msg = err;
+                    }
+                    tombstoned.push((*cand_idx, rel_key.clone(), reg.clone(), ck));
+                }
+                None => {
+                    to_resolve.push((*cand_idx, rel_key.clone(), reg.clone(), ck));
+                }
+            }
+        }
+
+        // Try cached healthy releases first (lowest cand_idx first).
+        for (cand_idx, rel_key, reg, ck, url, headers, source_label, max_height) in cached_healthy {
+            if std::time::Instant::now() >= deadline {
+                last_err_msg = "Timed out trying playback mirrors (55s budget exceeded)".to_string();
+                break;
+            }
+            let rel = &reg.release;
+            let seed = (
+                req.provider
+                    .clone()
+                    .unwrap_or_else(|| rel.provider.cache_key().to_string()),
+                req.subject_id
+                    .clone()
+                    .unwrap_or_else(|| reg.subject_id.clone()),
+                req.title.clone().unwrap_or_else(|| reg.title.clone()),
+            );
+            let target = ResolvedPlayTarget {
+                source_url: url,
+                headers,
+                max_height,
+                stream_filename: Some(rel.filename.clone()),
+                seed_meta: Some(seed),
+                source_label,
+                active_release_key: Some(rel_key.clone()),
+                fallback_notice: (cand_idx > 0).then(|| {
+                    format!(
+                        "Switched to playable {} mirror ({})",
+                        rel.quality.as_deref().unwrap_or("backup"),
+                        rel.source_label()
+                    )
+                }),
+                is_local_file: false,
+                init_timeout: fallback_init_timeout,
+            };
+            match prepare_from_target(&state, &library, &req, target).await {
+                Ok(resp) => {
+                    log::info!(
+                        "prepare_play ready in {}ms (4KHDHub cache hit, mode={}, src={})",
+                        prepare_started.elapsed().as_millis(),
+                        resp.mode,
+                        resp.source_label
+                    );
+                    return Ok(Json(resp));
+                }
+                Err(e) => {
+                    log::warn!("Cached 4KHDHub candidate {} failed playback init: {}", rel.filename, e.message);
+                    state
+                        .cache
+                        .set_json(
+                            &ck,
+                            &CachedFourKResolve {
+                                ok: false,
+                                url: None,
+                                headers: Vec::new(),
+                                source_label: String::new(),
+                                max_height: None,
+                                error: Some(e.message.clone()),
+                            },
+                            120,
+                        )
+                        .await;
+                    last_playback_init_err = Some(e.message.clone());
+                    last_err_msg = e.message;
+                }
+            }
+        }
+
+        // If every single release was tombstoned, retry them once in case the outage cleared.
+        if to_resolve.is_empty() && !tombstoned.is_empty() {
+            to_resolve = tombstoned;
+        }
+
+        // Race non-tombstoned candidates in hedged waves (primary gets a 250ms head-start).
+        let mut cursor = 0usize;
+        let mut inflight = tokio::task::JoinSet::new();
+        while cursor < to_resolve.len() || !inflight.is_empty() {
+            if std::time::Instant::now() >= deadline {
+                inflight.abort_all();
+                last_err_msg = "Timed out trying playback mirrors (55s budget exceeded)".to_string();
+                break;
+            }
+            while inflight.len() < FOURK_HEDGE_WIDTH && cursor < to_resolve.len() {
+                let (cand_idx, rel_key, reg, ck) = to_resolve[cursor].clone();
+                let is_hedge = cursor > 0;
+                cursor += 1;
+                let c = client.clone();
+                inflight.spawn(async move {
+                    if is_hedge {
+                        tokio::time::sleep(std::time::Duration::from_millis(FOURK_HEDGE_DELAY_MS)).await;
+                    }
+                    let res = c.resolve_release(&reg.release, ResolutionIntent::Playback).await;
+                    (cand_idx, rel_key, reg, ck, res)
+                });
+            }
+
+            let Some(joined) = inflight.join_next().await else {
+                break;
+            };
+            let Ok((cand_idx, rel_key, reg, ck, resolve_res)) = joined else {
+                continue;
+            };
+            match resolve_res {
                 Ok(resolved) => {
+                    state
+                        .cache
+                        .set_json(
+                            &ck,
+                            &CachedFourKResolve {
+                                ok: true,
+                                url: Some(resolved.url.clone()),
+                                headers: resolved.headers.clone(),
+                                source_label: resolved.source_label.clone(),
+                                max_height: resolved.max_height,
+                                error: None,
+                            },
+                            FOURK_POSITIVE_CACHE_TTL_SECS,
+                        )
+                        .await;
+                    let rel = &reg.release;
+                    let seed = (
+                        req.provider
+                            .clone()
+                            .unwrap_or_else(|| rel.provider.cache_key().to_string()),
+                        req.subject_id
+                            .clone()
+                            .unwrap_or_else(|| reg.subject_id.clone()),
+                        req.title.clone().unwrap_or_else(|| reg.title.clone()),
+                    );
+                    let remaining_candidates = cursor < to_resolve.len() || !inflight.is_empty();
                     let target = ResolvedPlayTarget {
                         source_url: resolved.url,
                         headers: resolved.headers,
@@ -321,27 +511,101 @@ async fn prepare_play(
                             )
                         }),
                         is_local_file: false,
+                        init_timeout: if remaining_candidates {
+                            std::time::Duration::from_secs(20)
+                        } else {
+                            std::time::Duration::from_secs(45)
+                        },
                     };
-                    match prepare_from_target(&state, &req, target).await {
-                        Ok(resp) => return Ok(Json(resp)),
+                    match prepare_from_target(&state, &library, &req, target).await {
+                        Ok(resp) => {
+                            inflight.abort_all();
+                            log::info!(
+                                "prepare_play ready in {}ms (4KHDHub hedged, cand_idx={cand_idx}, mode={}, src={})",
+                                prepare_started.elapsed().as_millis(),
+                                resp.mode,
+                                resp.source_label
+                            );
+                            return Ok(Json(resp));
+                        }
                         Err(e) => {
                             log::warn!(
                                 "4KHDHub candidate {} failed playback init: {}",
                                 rel.filename,
                                 e.message
                             );
+                            state
+                                .cache
+                                .set_json(
+                                    &ck,
+                                    &CachedFourKResolve {
+                                        ok: false,
+                                        url: None,
+                                        headers: Vec::new(),
+                                        source_label: String::new(),
+                                        max_height: None,
+                                        error: Some(e.message.clone()),
+                                    },
+                                    120,
+                                )
+                                .await;
                             last_playback_init_err = Some(e.message.clone());
                             last_err_msg = e.message;
-                            continue;
                         }
                     }
                 }
                 Err(e) => {
-                    last_err_msg = e.user_message().to_string();
-                    continue;
+                    let msg = e.user_message().to_string();
+                    state
+                        .cache
+                        .set_json(
+                            &ck,
+                            &CachedFourKResolve {
+                                ok: false,
+                                url: None,
+                                headers: Vec::new(),
+                                source_label: String::new(),
+                                max_height: None,
+                                error: Some(msg.clone()),
+                            },
+                            FOURK_NEGATIVE_CACHE_TTL_SECS,
+                        )
+                        .await;
+                    last_err_msg = msg;
                 }
             }
         }
+        if !primary_found && candidate_keys.len() == 1 {
+            return Err(ApiError::not_found(
+                "Release expired or not found; reload streams",
+            ));
+        }
+        return Err(ApiError::upstream(if let Some(init_err) = last_playback_init_err {
+            init_err
+        } else if last_err_msg.is_empty() {
+            "All mirrors failed upstream health check".to_string()
+        } else {
+            last_err_msg
+        }));
+    }
+
+    'candidates: for (cand_idx, rel_key, registered) in registered_candidates {
+        if std::time::Instant::now() >= deadline {
+            last_err_msg = "Timed out trying playback mirrors (55s budget exceeded)".to_string();
+            break;
+        }
+        let rel = &registered.release;
+        let seed = (
+            req.provider
+                .clone()
+                .unwrap_or_else(|| rel.provider.cache_key().to_string()),
+            req.subject_id
+                .clone()
+                .unwrap_or_else(|| registered.subject_id.clone()),
+            req.title
+                .clone()
+                .unwrap_or_else(|| registered.title.clone()),
+        );
 
         let max_h = Some(rel.resolution_u64()).filter(|&h| h > 0);
         for mirror in &rel.mirrors {
@@ -370,9 +634,18 @@ async fn prepare_play(
                     active_release_key: Some(rel_key.clone()),
                     fallback_notice: None,
                     is_local_file: true,
+                    init_timeout: fallback_init_timeout,
                 };
-                match prepare_from_target(&state, &req, target).await {
-                    Ok(resp) => return Ok(Json(resp)),
+                match prepare_from_target(&state, &library, &req, target).await {
+                    Ok(resp) => {
+                        log::info!(
+                            "prepare_play ready in {}ms (local, mode={}, src={})",
+                            prepare_started.elapsed().as_millis(),
+                            resp.mode,
+                            resp.source_label
+                        );
+                        return Ok(Json(resp));
+                    }
                     Err(e) => {
                         last_err_msg = e.message;
                         continue;
@@ -408,9 +681,18 @@ async fn prepare_play(
                         active_release_key: Some(rel_key.clone()),
                         fallback_notice: notice,
                         is_local_file: false,
+                        init_timeout: fallback_init_timeout,
                     };
-                    match prepare_from_target(&state, &req, target).await {
-                        Ok(resp) => return Ok(Json(resp)),
+                    match prepare_from_target(&state, &library, &req, target).await {
+                        Ok(resp) => {
+                            log::info!(
+                                "prepare_play ready in {}ms (mode={}, src={})",
+                                prepare_started.elapsed().as_millis(),
+                                resp.mode,
+                                resp.source_label
+                            );
+                            return Ok(Json(resp));
+                        }
                         Err(e) => {
                             last_playback_init_err = Some(e.message.clone());
                             last_err_msg = e.message;
@@ -431,6 +713,7 @@ async fn prepare_play(
                             active_release_key: Some(rel_key.clone()),
                             fallback_notice: None,
                             is_local_file: false,
+                            init_timeout: fallback_init_timeout,
                         });
                     }
                 }
@@ -447,7 +730,7 @@ async fn prepare_play(
     }
 
     if let Some(tf) = timeout_fallback {
-        return prepare_from_target(&state, &req, tf).await.map(Json);
+        return prepare_from_target(&state, &library, &req, tf).await.map(Json);
     }
 
     if !primary_found && candidate_keys.len() == 1 {
@@ -494,6 +777,7 @@ async fn resolve_direct_non_release_target(
             active_release_key: None,
             fallback_notice: None,
             is_local_file: true,
+            init_timeout: std::time::Duration::from_secs(45),
         }));
     }
 
@@ -509,6 +793,7 @@ async fn resolve_direct_non_release_target(
                 active_release_key: None,
                 fallback_notice: None,
                 is_local_file: false,
+                init_timeout: std::time::Duration::from_secs(45),
             }));
         }
         let entry = state
@@ -526,6 +811,7 @@ async fn resolve_direct_non_release_target(
             active_release_key: None,
             fallback_notice: None,
             is_local_file: false,
+            init_timeout: std::time::Duration::from_secs(45),
         }));
     }
 
@@ -534,6 +820,7 @@ async fn resolve_direct_non_release_target(
 
 async fn prepare_from_target(
     state: &Arc<AppState>,
+    library: &Library,
     req: &PreparePlayRequest,
     target: ResolvedPlayTarget,
 ) -> Result<PreparePlayResponse, ApiError> {
@@ -541,7 +828,7 @@ async fn prepare_from_target(
     if start_secs == 0.0
         && let Some((ref provider, ref subject_id, ref title)) = target.seed_meta
         && !subject_id.is_empty()
-        && let Ok(hist) = state.history.lock()
+        && let Ok(hist) = library.history.lock()
         && let Some(prev) = hist.get_item(
             provider,
             subject_id,
@@ -560,6 +847,7 @@ async fn prepare_from_target(
     let stream_filename = target.stream_filename;
     let seed_meta = target.seed_meta;
     let is_local_file = target.is_local_file;
+    let init_timeout = target.init_timeout;
 
     let is_preview_sample = source_url.contains("/preview/");
     let lower = source_url
@@ -575,9 +863,19 @@ async fn prepare_from_target(
     let likely_container_needs_probe =
         is_transcode_container(source_url.as_str()) || is_transcode_container(filename_lower);
 
-    // Probe local files or non-browser containers; skip extra CDN connections on direct remote MP4s
-    // so rate-limited CDNs (e.g. bcdn*) are not hit concurrently before playback begins.
-    let probe = if is_manifest || is_live_tv || (!is_local_file && !likely_container_needs_probe) {
+    let want_original = req
+        .quality_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("original"));
+    // Give HD progressive catalog releases fast adaptive startup (360p -> 720p -> 1080p)
+    // unless the user explicitly requested original/2160p direct quality.
+    let adaptive_file = !want_original && !is_live_tv && !is_manifest && !is_local_file
+        && seed_meta.is_some() && max_height.is_some_and(|h| h >= 720);
+    let need_probe = is_local_file
+        || likely_container_needs_probe
+        || adaptive_file
+        || (want_original && max_height.is_some_and(|h| h >= 720));
+    let probe = if is_manifest || is_live_tv || !need_probe {
         None
     } else {
         let probe_key = format!("probe:{}", crate::cache::md5_hex(&source_url));
@@ -601,7 +899,7 @@ async fn prepare_from_target(
         .and_then(|p| p.duration_secs)
         .or(req.duration_hint_secs);
 
-    let session_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let session_id = uuid::Uuid::new_v4().simple().to_string();
 
     if let Some((provider, subject_id, title)) = seed_meta
         && !subject_id.is_empty()
@@ -627,7 +925,7 @@ async fn prepare_from_target(
             completed: false,
             stream_filename: stream_filename.clone(),
         };
-        if let Ok(mut hist) = state.history.lock() {
+        if let Ok(mut hist) = library.history.lock() {
             if item.duration_seconds.is_none()
                 && let Some(prev) = hist.get_item(
                     &item.provider,
@@ -640,22 +938,27 @@ async fn prepare_from_target(
                 item.duration_seconds = prev.duration_seconds;
             }
             hist.record_start(&item, start_secs.round() as u64);
-            state.save_history(&hist);
+            library.save_history(&hist);
         }
     }
 
-    if needs_ffmpeg_hls(&source_url, stream_filename.as_deref(), probe.as_ref()) {
+    if (adaptive_file && probe.is_some()) || needs_ffmpeg_hls(&source_url, stream_filename.as_deref(), probe.as_ref()) {
         let sess = create_or_restart_session(
             state,
+            library.owner(),
             session_id.clone(),
             source_url.clone(),
             headers.clone(),
             probe.clone(),
+            max_height,
+            if want_original { "original" } else { "adaptive" },
             start_secs,
             is_live_tv,
+            init_timeout,
         )
         .await?;
         let generation = active_generation(&sess);
+        let start_secs = sess.start_offset_secs.lock().map(|v| *v).unwrap_or(start_secs);
 
         let audio_tracks = sess
             .audio_tracks
@@ -716,6 +1019,9 @@ async fn prepare_from_target(
             resume_position_secs: (start_secs > 0.0).then_some(start_secs),
             generation: Some(generation),
             processing_mode: Some(sess.processing_mode),
+            source_height: Some(sess.source_height),
+            hls_heights: sess.output_heights.clone(),
+            quality_mode: sess.quality_mode,
             audio_tracks,
             embedded_subtitles,
             thumb_job_id,
@@ -809,6 +1115,9 @@ async fn prepare_from_target(
         resume_position_secs: (start_secs > 0.0).then_some(start_secs),
         generation: None,
         processing_mode: Some("direct"),
+        source_height: effective_source_tier_opt(probe.as_ref(), max_height),
+        hls_heights: Vec::new(),
+        quality_mode: "original",
         audio_tracks: probe
             .as_ref()
             .map(|p| {
@@ -1201,7 +1510,7 @@ fn build_hls_response(file: &str, data: Vec<u8>) -> Response {
     let cache_ctrl = if file.ends_with(".m3u8") || file.ends_with(".vtt") {
         "no-store"
     } else {
-        "public, max-age=3600, immutable"
+        "private, max-age=3600, immutable"
     };
     let mut resp = Response::new(Body::from(data));
     *resp.status_mut() = StatusCode::OK;
@@ -1214,4 +1523,35 @@ fn build_hls_response(file: &str, data: Vec<u8>) -> Response {
         HeaderValue::from_static(cache_ctrl),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_avoids_samples_and_expensive_sources() {
+        let stream = |quality: &str, sample: bool| StreamOptionDto {
+            quality: quality.into(),
+            is_preview_sample: sample,
+            filename: "fixture.mkv".into(),
+            codec: Some("h264".into()),
+            release_key: String::new(),
+            provider: String::new(),
+            language: None,
+            size_bytes: None,
+            source_label: String::new(),
+            requires_resolve: false,
+            relay_url: None,
+        };
+        let mut sources = [
+            stream("4K UHD", false),
+            stream("1080p", false),
+            stream("720p", true),
+            stream("480p", false),
+            stream("720p", false),
+        ];
+        sources.sort_by_key(source_rank);
+        assert_eq!(sources.map(|s| s.quality), ["720p", "1080p", "480p", "4K UHD", "720p"]);
+    }
 }

@@ -3,6 +3,7 @@ import { NavLink } from "react-router-dom";
 import { normalizeProviderKey, PROVIDERS } from "../utils/format";
 
 interface NavbarProps {
+  viewer: boolean;
   activeProvider: string;
   onChangeProvider: (provider: string) => void;
   onOpenSearch: () => void;
@@ -11,6 +12,7 @@ interface NavbarProps {
 }
 
 export function Navbar({
+  viewer,
   activeProvider,
   onChangeProvider,
   onOpenSearch,
@@ -33,7 +35,7 @@ export function Navbar({
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#E50914] font-display text-lg font-extrabold tracking-tight text-white shadow-lg shadow-[#E50914]/30">
               M
             </span>
-            <div className="leading-none">
+            <div className="hidden leading-none min-[380px]:block">
               <span className="font-display text-base font-bold tracking-wide text-white">
                 MOVIEBOX
               </span>
@@ -56,19 +58,21 @@ export function Navbar({
               <Heart className="h-4 w-4" />
               Favorites
             </NavLink>
-            <NavLink to="/downloads" className={navClass}>
-              <Download className="h-4 w-4" />
-              Downloads
-              {activeDownloadCount > 0 && (
-                <span className="ml-1 rounded-full bg-[#E50914] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                  {activeDownloadCount}
-                </span>
-              )}
-            </NavLink>
-            <NavLink to="/addons" className={navClass}>
-              <Puzzle className="h-4 w-4" />
-              Addons
-            </NavLink>
+            {!viewer && <>
+              <NavLink to="/downloads" className={navClass}>
+                <Download className="h-4 w-4" />
+                Downloads
+                {activeDownloadCount > 0 && (
+                  <span className="ml-1 rounded-full bg-[#E50914] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                    {activeDownloadCount}
+                  </span>
+                )}
+              </NavLink>
+              <NavLink to="/addons" className={navClass}>
+                <Puzzle className="h-4 w-4" />
+                Addons
+              </NavLink>
+            </>}
           </nav>
         </div>
 
@@ -92,6 +96,7 @@ export function Navbar({
 
           <button
             type="button"
+            aria-label="Search titles"
             onClick={onOpenSearch}
             className="flex items-center gap-2 rounded-full border border-[#26262E] bg-[#131317] px-3.5 py-1.5 text-sm text-[#A1A1AA] transition-colors hover:border-white/25 hover:text-white"
           >

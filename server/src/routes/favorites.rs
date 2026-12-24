@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
 use axum::routing::{get, post};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -9,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use moviebox_tui::favorites::FavoriteItem;
 
 use crate::routes::catalog::proxied_poster;
-use crate::state::{ApiError, AppState};
+use crate::state::{ApiError, AppState, Library};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -26,7 +25,7 @@ struct FavoriteDto {
 }
 
 async fn list_favorites(
-    State(state): State<Arc<AppState>>,
+    axum::Extension(state): axum::Extension<Arc<Library>>,
 ) -> Result<Json<Vec<FavoriteDto>>, ApiError> {
     let items = state
         .favorites
@@ -67,7 +66,7 @@ struct ToggleFavoriteResponse {
 }
 
 async fn toggle_favorite(
-    State(state): State<Arc<AppState>>,
+    axum::Extension(state): axum::Extension<Arc<Library>>,
     Json(req): Json<ToggleFavoriteRequest>,
 ) -> Result<Json<ToggleFavoriteResponse>, ApiError> {
     let item = FavoriteItem {

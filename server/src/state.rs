@@ -531,6 +531,7 @@ pub struct TranscodeSubtitleTrack {
 }
 
 pub struct TranscodeSession {
+    pub owner: PathBuf,
     pub id: String,
     pub source_url: String,
     pub headers: Vec<(String, String)>,
@@ -538,6 +539,9 @@ pub struct TranscodeSession {
     pub duration_secs: Option<f64>,
     pub video_codec: String,
     pub can_copy_video: bool,
+    pub source_height: u32,
+    pub output_heights: Vec<u32>,
+    pub quality_mode: &'static str,
     pub audio_tracks: Vec<TranscodeAudioTrack>,
     pub subtitle_tracks: Vec<TranscodeSubtitleTrack>,
     pub start_offset_secs: Mutex<f64>,
@@ -569,6 +573,59 @@ pub struct ThumbJob {
     pub status: Mutex<ThumbEvent>,
 }
 
+pub struct Library {
+    paths: StoragePaths,
+    pub viewer: bool,
+    pub history: Mutex<HistoryManager>,
+    pub favorites: Mutex<FavoritesManager>,
+}
+
+impl Library {
+    pub fn open(paths: StoragePaths, viewer: bool) -> Self {
+        let mut history = if paths.history_path.exists()
+            && let Ok(content) = std::fs::read_to_string(&paths.history_path)
+            && let Ok(mut parsed) = serde_json::from_str::<HistoryManager>(&content)
+        {
+            parsed.reconcile_pending_playback_states();
+            parsed
+        } else {
+            HistoryManager::default()
+        };
+        history.set_storage_path(paths.history_path.clone());
+
+        let mut favorites = FavoritesManager::load_from_path(&paths.favorites_path);
+        favorites.set_storage_path(paths.favorites_path.clone());
+        Self {
+            paths,
+            viewer,
+            history: Mutex::new(history),
+            favorites: Mutex::new(favorites),
+        }
+    }
+
+    pub(crate) fn owner(&self) -> &std::path::Path {
+        &self.paths.history_path
+    }
+
+    pub fn try_save_history(&self, guard: &HistoryManager) -> Result<(), ApiError> {
+        guard
+            .save_to_path(&self.paths.history_path)
+            .map_err(|e| ApiError::internal(format!("Failed saving history: {e}")))
+    }
+
+    pub fn save_history(&self, guard: &HistoryManager) {
+        if let Err(err) = self.try_save_history(guard) {
+            log::warn!("{}", err.message);
+        }
+    }
+
+    pub fn try_save_favorites(&self, guard: &FavoritesManager) -> Result<(), ApiError> {
+        guard
+            .try_save_to_path(&self.paths.favorites_path)
+            .map_err(|e| ApiError::internal(format!("Failed saving favorites: {e}")))
+    }
+}
+
 pub struct AppState {
     pub service: MovieBoxService,
     pub http: reqwest::Client,
@@ -582,8 +639,8 @@ pub struct AppState {
     pub tv_channels: RwLock<HashMap<String, TvChannelEntry>>,
     pub subtitle_registry: Arc<SubtitleRegistry>,
     pub poster_cache: Arc<RwLock<PosterCache>>,
-    pub history: Arc<Mutex<HistoryManager>>,
-    pub favorites: Arc<Mutex<FavoritesManager>>,
+    pub library: Arc<Library>,
+    pub accounts: crate::accounts::Accounts,
     pub transcodes: Arc<RwLock<HashMap<String, Arc<TranscodeSession>>>>,
     pub transcode_semaphore: Arc<tokio::sync::Semaphore>,
     pub thumb_jobs: Arc<RwLock<HashMap<String, Arc<ThumbJob>>>>,
@@ -612,6 +669,15 @@ impl AppState {
         allow_private_net: bool,
         api_token: Option<String>,
     ) -> Arc<Self> {
+        Self::with_accounts(paths, allow_private_net, api_token, crate::accounts::Accounts::from_env())
+    }
+
+    pub(crate) fn with_accounts(
+        paths: StoragePaths,
+        allow_private_net: bool,
+        api_token: Option<String>,
+        accounts: crate::accounts::Accounts,
+    ) -> Arc<Self> {
         let http = moviebox_tui::net::http_client_builder_base()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
@@ -625,19 +691,7 @@ impl AppState {
             .build()
             .unwrap_or_else(|_| http.clone());
 
-        let mut history = if paths.history_path.exists()
-            && let Ok(content) = std::fs::read_to_string(&paths.history_path)
-            && let Ok(mut parsed) = serde_json::from_str::<HistoryManager>(&content)
-        {
-            parsed.reconcile_pending_playback_states();
-            parsed
-        } else {
-            HistoryManager::default()
-        };
-        history.set_storage_path(paths.history_path.clone());
-
-        let mut favorites = FavoritesManager::load_from_path(&paths.favorites_path);
-        favorites.set_storage_path(paths.favorites_path.clone());
+        let library = Arc::new(Library::open(paths.clone(), false));
         let (thumb_tx, _) = broadcast::channel(64);
 
         let dl_dir = moviebox_tui::service::resolve_download_dir(None);
@@ -655,8 +709,8 @@ impl AppState {
             tv_channels: RwLock::new(HashMap::new()),
             subtitle_registry: Arc::new(SubtitleRegistry::default()),
             poster_cache: Arc::new(RwLock::new(PosterCache::default())),
-            history: Arc::new(Mutex::new(history)),
-            favorites: Arc::new(Mutex::new(favorites)),
+            library,
+            accounts,
             transcodes: Arc::new(RwLock::new(HashMap::new())),
             transcode_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             thumb_jobs: Arc::new(RwLock::new(HashMap::new())),
@@ -671,44 +725,6 @@ impl AppState {
 
         crate::ffmpeg::spawn_session_reaper(Arc::clone(&state));
         state
-    }
-
-    pub fn load_history_from_disk(&self) -> HistoryManager {
-        let mut parsed = if self.paths.history_path.exists()
-            && let Ok(content) = std::fs::read_to_string(&self.paths.history_path)
-            && let Ok(mut parsed) = serde_json::from_str::<HistoryManager>(&content)
-        {
-            parsed.reconcile_pending_playback_states();
-            parsed
-        } else {
-            HistoryManager::default()
-        };
-        parsed.set_storage_path(self.paths.history_path.clone());
-        parsed
-    }
-
-    pub fn try_save_history(&self, guard: &HistoryManager) -> Result<(), ApiError> {
-        guard
-            .save_to_path(&self.paths.history_path)
-            .map_err(|e| ApiError::internal(format!("Failed saving history: {e}")))
-    }
-
-    pub fn save_history(&self, guard: &HistoryManager) {
-        if let Err(err) = self.try_save_history(guard) {
-            log::warn!("{}", err.message);
-        }
-    }
-
-    pub fn try_save_favorites(&self, guard: &FavoritesManager) -> Result<(), ApiError> {
-        guard
-            .try_save_to_path(&self.paths.favorites_path)
-            .map_err(|e| ApiError::internal(format!("Failed saving favorites: {e}")))
-    }
-
-    pub fn save_favorites(&self, guard: &FavoritesManager) {
-        if let Err(err) = self.try_save_favorites(guard) {
-            log::warn!("{}", err.message);
-        }
     }
 
     pub fn load_config(&self) -> moviebox_tui::config::Config {

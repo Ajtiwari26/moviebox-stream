@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   ArrowLeft,
   Check,
   Download,
@@ -13,9 +12,9 @@ import {
 import { useNavigate, useParams } from "react-router-dom";
 import { api, apiUrl } from "../api/client";
 import type { StreamOption, SubtitleOption, TitleDetailsResponse } from "../types/api";
-import { formatBytes, formatTime, providerLabel } from "../utils/format";
+import { formatTime, providerLabel } from "../utils/format";
 
-export function DetailsPage() {
+export function DetailsPage({ viewer }: { viewer: boolean }) {
   const { provider = "moviebox", id = "" } = useParams();
   const navigate = useNavigate();
 
@@ -137,15 +136,12 @@ export function DetailsPage() {
           titleData.resume.episode === selectedEpisode)),
   );
 
-  const launchStream = (stream?: StreamOption, resumeAtSecs?: number) => {
-    const picked = stream ?? streams.find((s) => !s.is_preview_sample) ?? streams[0];
+  const launchStream = (resumeAtSecs?: number) => {
     const qs = new URLSearchParams({
       season: String(isSeries ? selectedSeason : 0),
       episode: String(isSeries ? selectedEpisode : 0),
     });
-    if (picked) {
-      qs.set("release_key", picked.release_key);
-    }
+    if (details) qs.set("title", details.title);
     if (resumeAtSecs && resumeAtSecs > 0) {
       qs.set("t", String(Math.floor(resumeAtSecs)));
     }
@@ -334,10 +330,8 @@ export function DetailsPage() {
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
                 type="button"
-                disabled={loadingStreams || streams.length === 0}
                 onClick={() =>
                   launchStream(
-                    undefined,
                     matchesResumeSelection ? titleData?.resume?.progress_seconds : undefined,
                   )
                 }
@@ -427,85 +421,20 @@ export function DetailsPage() {
           </div>
         </div>
 
-        {/* Streams / Resolutions Section */}
-        <section className="mt-10 rounded-2xl border border-[#1F1F23] bg-[#131317] p-6">
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="font-display text-xl font-bold text-white">
-              Available Streams {isSeries ? `— S${selectedSeason}:E${selectedEpisode}` : ""}
-            </h2>
-            {loadingStreams && <Loader2 className="h-4 w-4 animate-spin text-[#E50914]" />}
-          </div>
-
-          {streamsError && (
-            <div className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
-              {streamsError}
-            </div>
-          )}
-
-          {!loadingStreams && streams.length === 0 ? (
-            <p className="text-sm text-[#71717A]">No playable mirrors found for this selection.</p>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-              {streams.map((st) => (
-                <div
-                  key={st.release_key}
-                  className="flex flex-col justify-between gap-3 rounded-xl border border-[#26262E] bg-[#0B0B0F] p-4 transition-colors hover:border-white/25"
-                >
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded bg-[#E50914] px-2 py-0.5 font-mono-tech text-xs font-bold text-white">
-                        {st.quality}
-                      </span>
-                      {st.codec && (
-                        <span className="rounded bg-white/10 px-2 py-0.5 font-mono-tech text-[11px] text-[#D4D4D8]">
-                          {st.codec}
-                        </span>
-                      )}
-                      {st.size_bytes && (
-                        <span className="font-mono-tech text-xs text-[#A1A1AA]">
-                          {formatBytes(st.size_bytes)}
-                        </span>
-                      )}
-                      {st.is_preview_sample && (
-                        <span
-                          title="Upstream CDN returned a 15-minute /preview/ sample stream"
-                          className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 font-mono-tech text-[10px] font-semibold text-amber-300"
-                        >
-                          <AlertTriangle className="h-3 w-3" />
-                          15m Sample
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-2 line-clamp-1 text-sm font-medium text-white">{st.filename}</p>
-                    <p className="mt-0.5 font-mono-tech text-xs text-[#71717A]">
-                      Source: {st.source_label}
-                      {st.language ? ` · ${st.language}` : ""}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => launchStream(st)}
-                      className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#E50914] py-2 text-xs font-bold text-white hover:bg-[#f4121e]"
-                    >
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                      Stream Now
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleQueueDownload(st)}
-                      aria-label={`Download ${st.quality}`}
-                      className="flex items-center justify-center rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs font-medium text-white hover:bg-white/15"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+        {streamsError && <p className="mt-4 text-sm text-amber-200">{streamsError}</p>}
+        {!viewer && !loadingStreams && streams.some(s => !s.is_preview_sample) && (
+          <button
+            type="button"
+            onClick={() => {
+              const file = streams.filter(s => !s.is_preview_sample)
+                .sort((a, b) => (a.size_bytes ?? Infinity) - (b.size_bytes ?? Infinity))[0];
+              if (file) void handleQueueDownload(file);
+            }}
+            className="mt-4 flex items-center gap-2 rounded-lg border border-white/15 px-4 py-2 text-sm hover:bg-white/10"
+          >
+            <Download className="h-4 w-4" /> Download {isSeries ? `S${selectedSeason} E${selectedEpisode}` : "movie"}
+          </button>
+        )}
 
         {/* Seasons & Episodes Picker */}
         {isSeries && details.seasons.length > 0 && (

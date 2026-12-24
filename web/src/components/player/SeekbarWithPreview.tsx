@@ -383,7 +383,7 @@ export function SeekbarWithPreview({
         }}
         onPointerCancel={resetPointerState}
         onLostPointerCapture={resetPointerState}
-        className="group/bar relative flex h-5 cursor-pointer items-center"
+        className="group/bar relative flex touch-none h-6 cursor-pointer items-center"
       >
         <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/25 transition-all group-hover/bar:h-2">
           <div

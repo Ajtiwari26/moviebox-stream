@@ -145,6 +145,8 @@ impl FourKHdHubClient {
         }
         let referer = self.base_url.as_str().trim_end_matches('/').to_string();
         use futures::StreamExt;
+        let is_playback = intent == ResolutionIntent::Playback;
+        let resolve_timeout_ms = if is_playback { 4500 } else { 7000 };
         let mut resolve_tasks = futures::stream::FuturesUnordered::new();
         for mirror in &release.mirrors {
             let client = self.client.clone();
@@ -166,7 +168,7 @@ impl FourKHdHubClient {
                             .map(|url| vec![(url, mirror_label, mirror_headers)])
                     }
                 };
-                tokio::time::timeout(std::time::Duration::from_millis(7000), fetch)
+                tokio::time::timeout(std::time::Duration::from_millis(resolve_timeout_ms), fetch)
                     .await
                     .map_err(|_| {
                         FourKHdHubError::NoPlayableMirror("mirror resolver timed out".into())
@@ -179,9 +181,20 @@ impl FourKHdHubClient {
         let mut seen = std::collections::HashSet::new();
         let mut spawned_preflights = 0usize;
         let mut fallbacks = Vec::new();
+        let mut fallback_deadline: Option<tokio::time::Instant> = None;
 
         loop {
+            let grace_sleep = async {
+                match fallback_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
+                _ = grace_sleep, if fallback_deadline.is_some() => {
+                    // Stop waiting for slow mirrors once a healthy fallback has survived the grace window.
+                    break;
+                }
                 Some(resolve_res) = resolve_tasks.next(), if !resolve_tasks.is_empty() => {
                     if let Ok(mut cand_list) = resolve_res {
                         cand_list.sort_by_key(|(url, label, _)| hubcloud::score(url, label, intent));
@@ -240,6 +253,12 @@ impl FourKHdHubClient {
                             });
                         }
                         fallbacks.push((is_seekable, resolved_score, playable_url, label, headers));
+                        if is_playback && fallback_deadline.is_none() {
+                            fallback_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(1200),
+                            );
+                        }
                     }
                 }
                 else => break,

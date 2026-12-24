@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
 import { Check, FolderDown, Sliders, X } from "lucide-react";
-import { api } from "../api/client";
+import { api, type AuthStatusResponse } from "../api/client";
 import type { ConfigResponse } from "../types/api";
 import { useSubtitleStyles } from "../hooks/useSubtitleStyles";
 
 interface SettingsModalProps {
+  account: AuthStatusResponse | null;
   open: boolean;
   onClose: () => void;
 }
 
-export function SettingsModal({ open, onClose }: SettingsModalProps) {
+export function SettingsModal({ account, open, onClose }: SettingsModalProps) {
+  const [logoutError, setLogoutError] = useState(false);
   const [cfgResp, setCfgResp] = useState<ConfigResponse | null>(null);
   const [downloadDir, setDownloadDir] = useState("");
   const [saving, setSaving] = useState(false);
@@ -17,7 +19,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
   const { styles, updateStyle, resetStyles } = useSubtitleStyles();
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || account?.viewer) return;
     api
       .getConfig()
       .then((res) => {
@@ -25,7 +27,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
         setDownloadDir(res.config.download_dir ?? res.resolved_download_dir);
       })
       .catch(() => undefined);
-  }, [open]);
+  }, [open, account]);
 
   if (!open) return null;
 
@@ -50,7 +52,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-xl rounded-2xl border border-[#26262E] bg-[#131317] p-6 shadow-2xl">
+      <div className="max-h-[90dvh] w-full max-w-xl overflow-y-auto rounded-2xl border border-[#26262E] bg-[#131317] p-6 shadow-2xl">
         <div className="flex items-center justify-between border-b border-[#1F1F23] pb-4">
           <div className="flex items-center gap-2.5">
             <Sliders className="h-5 w-5 text-[#E50914]" />
@@ -67,33 +69,44 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
         </div>
 
         <div className="mt-5 space-y-5">
-          <div>
-            <label className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
-              <FolderDown className="h-4 w-4 text-[#E50914]" />
-              Download Directory (Shared with MovieBox-TUI CLI)
-            </label>
-            <div className="mt-2 flex gap-2">
-              <input
-                value={downloadDir}
-                onChange={(e) => setDownloadDir(e.target.value)}
-                className="flex-1 rounded-xl border border-[#26262E] bg-[#0B0B0F] px-3.5 py-2 font-mono-tech text-xs text-white outline-none focus:border-[#E50914]"
-              />
-              <button
-                type="button"
-                disabled={saving}
-                onClick={saveConfig}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#E50914] px-4 py-2 text-xs font-semibold text-white hover:bg-[#f4121e] disabled:opacity-50"
-              >
-                {savedBanner && <Check className="h-3.5 w-3.5" />}
-                {savedBanner ? "Saved" : "Save"}
-              </button>
+          {account?.auth_required && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="break-all text-sm">{account.viewer || "Administrator"}</span>
+              <button type="button" className="rounded-lg bg-white/10 px-4 py-2 text-sm" onClick={() => {
+                api.logout().then(() => window.location.replace("/")).catch(() => setLogoutError(true));
+              }}>Sign out</button>
+              {logoutError && <p role="alert">Sign-out failed. Please try again.</p>}
             </div>
-            {cfgResp && (
-              <p className="mt-1.5 font-mono-tech text-[11px] text-[#71717A]">
-                Resolved: {cfgResp.resolved_download_dir}
-              </p>
-            )}
-          </div>
+          )}
+          {!account?.viewer && (
+            <div>
+              <label className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
+                <FolderDown className="h-4 w-4 text-[#E50914]" />
+                Download Directory (Shared with MovieBox-TUI CLI)
+              </label>
+              <div className="mt-2 flex gap-2">
+                <input
+                  value={downloadDir}
+                  onChange={(e) => setDownloadDir(e.target.value)}
+                  className="flex-1 rounded-xl border border-[#26262E] bg-[#0B0B0F] px-3.5 py-2 font-mono-tech text-xs text-white outline-none focus:border-[#E50914]"
+                />
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={saveConfig}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#E50914] px-4 py-2 text-xs font-semibold text-white hover:bg-[#f4121e] disabled:opacity-50"
+                >
+                  {savedBanner && <Check className="h-3.5 w-3.5" />}
+                  {savedBanner ? "Saved" : "Save"}
+                </button>
+              </div>
+              {cfgResp && (
+                <p className="mt-1.5 font-mono-tech text-[11px] text-[#71717A]">
+                  Resolved: {cfgResp.resolved_download_dir}
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="border-t border-[#1F1F23] pt-4">
             <div className="flex items-center justify-between">

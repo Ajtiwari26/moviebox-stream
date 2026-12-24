@@ -191,6 +191,9 @@ pub fn allowed_cors_layer() -> CorsLayer {
 struct AuthStatusResponse {
     auth_required: bool,
     authenticated: bool,
+    token_enabled: bool,
+    firebase_project_id: Option<String>,
+    viewer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -260,20 +263,35 @@ async fn auth_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Json<AuthStatusResponse> {
-    let Some(expected) = configured_api_token(&state) else {
-        return Json(AuthStatusResponse {
-            auth_required: false,
-            authenticated: true,
-        });
-    };
+    let expected = configured_api_token(&state);
+    let required = expected.is_some() || state.accounts.project.is_some();
     let provided = extract_token_from_headers(&headers);
-    let authenticated = provided
-        .as_deref()
-        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+    let admin = expected.zip(provided.as_deref())
+        .is_some_and(|(a,b)| constant_time_eq(a.as_bytes(), b.as_bytes()));
+    let viewer = match provided {
+        Some(id) if !admin => state.accounts.get(&id).await.map(|s| s.label),
+        _ => None,
+    };
     Json(AuthStatusResponse {
-        auth_required: true,
-        authenticated,
+        auth_required: required,
+        authenticated: !required || admin || viewer.is_some(),
+        token_enabled: expected.is_some(),
+        firebase_project_id: state.accounts.project.clone(),
+        viewer,
     })
+}
+
+async fn auth_firebase(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AuthLoginRequest>,
+) -> Result<Response, crate::state::ApiError> {
+    let id = state.accounts.login(&state, &payload.token).await?;
+    if let Some(old) = extract_cookie_token(&headers) {
+        state.accounts.revoke(&old).await;
+    }
+    let cookie = build_session_cookie(&id, crate::accounts::TTL, is_https_request(&headers));
+    Ok(([(header::SET_COOKIE, cookie)], Json(serde_json::json!({"ok": true}))).into_response())
 }
 
 async fn auth_login(
@@ -282,6 +300,9 @@ async fn auth_login(
     Json(payload): Json<AuthLoginRequest>,
 ) -> Response {
     let Some(expected) = configured_api_token(&state) else {
+        if state.accounts.project.is_some() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         return (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -327,7 +348,10 @@ async fn auth_login(
     resp
 }
 
-async fn auth_logout(headers: HeaderMap) -> Response {
+async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(id) = extract_cookie_token(&headers) {
+        state.accounts.revoke(&id).await;
+    }
     let secure = is_https_request(&headers);
     let cookie = build_session_cookie("", 0, secure);
     let mut resp = (
@@ -346,6 +370,7 @@ pub fn auth_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/firebase", post(auth_firebase))
         .route("/api/auth/logout", post(auth_logout))
 }
 
@@ -410,28 +435,35 @@ fn extract_request_token(req: &Request<Body>) -> Option<String> {
 /// Optional bearer/header/cookie/query API token guard for `/api/*` routes (excluding health & auth).
 pub async fn api_auth_middleware(
     State(state): State<Arc<AppState>>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let Some(expected) = configured_api_token(&state) else {
-        return next.run(req).await;
-    };
-
     let path = req.uri().path();
-    if !path.starts_with("/api/")
-        || path == "/api/health"
-        || path == "/api/auth/status"
-        || path == "/api/auth/login"
-        || path == "/api/auth/logout"
-    {
+    if !path.starts_with("/api/") || path == "/api/health" || path.starts_with("/api/auth/") {
         return next.run(req).await;
     }
 
-    let provided = extract_request_token(&req);
-    if provided
-        .as_deref()
-        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
+    let expected = configured_api_token(&state);
+    let admin = expected.is_some_and(|secret| extract_request_token(&req)
+        .is_some_and(|t| constant_time_eq(t.as_bytes(), secret.as_bytes())));
+    if admin || (expected.is_none() && state.accounts.project.is_none()) {
+        req.extensions_mut().insert(state.library.clone());
+        return next.run(req).await;
+    }
+    if let Some(id) = extract_cookie_token(req.headers())
+        && let Some(session) = state.accounts.get(&id).await
     {
+        if path.starts_with("/api/downloads") || path.starts_with("/api/addons")
+            || path == "/api/config" || path == "/api/tv/playlists" {
+            return crate::state::ApiError::forbidden("Administrator access required").into_response();
+        }
+        if let Some(sid) = path.strip_prefix("/api/player/").and_then(|s| s.split('/').next())
+            && !state.transcodes.read().await.get(sid)
+                .is_some_and(|s| s.owner == session.library.owner())
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        req.extensions_mut().insert(session.library);
         return next.run(req).await;
     }
 

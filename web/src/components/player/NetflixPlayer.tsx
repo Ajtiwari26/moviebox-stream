@@ -14,7 +14,6 @@ import {
   Settings,
   SkipBack,
   SkipForward,
-  Sparkles,
   Subtitles,
   Volume2,
   VolumeX,
@@ -31,7 +30,8 @@ import type {
 import { formatTime } from "../../utils/format";
 import { parseThumbnailSpritesVtt, type ThumbnailCue } from "../../utils/vttParser";
 import { AudioSubtitleMenu, type UnifiedAudioOption } from "./AudioSubtitleMenu";
-import { QualitySelectorList } from "./QualityMenu";
+import { bufferedAhead, nextCeiling } from "./playbackPolicy";
+import { getDisplayTierHeight, QualitySelectorList } from "./QualityMenu";
 import { SeekbarWithPreview } from "./SeekbarWithPreview";
 import { SubtitleOverlay } from "./SubtitleOverlay";
 import { UpNextOverlay } from "./UpNextOverlay";
@@ -73,12 +73,19 @@ interface NetflixPlayerProps {
   activeReleaseKey?: string | null;
   switchingStream?: boolean;
   onSelectStream?: (stream: StreamOption, resumeAtSecs?: number) => void;
+  onSelectQualityMode?: (
+    mode: "adaptive" | "original",
+    ceilingHeight: number | null,
+    resumeAtSecs: number,
+  ) => void;
   dubOptions?: AudioDubOption[];
   activeDubSubjectId?: string;
   onSelectDubSubject?: (subjectId: string, resumeAtSecs: number) => void;
   prevEpisode?: Episode | null;
   nextEpisode?: Episode | null;
   onSwitchEpisode?: (ep: Episode) => void;
+  selectedHeight: number | null;
+  setSelectedHeight: (value: number | null) => void;
   onBack: () => void;
 }
 
@@ -101,12 +108,15 @@ export function NetflixPlayer({
   activeReleaseKey,
   switchingStream = false,
   onSelectStream,
+  onSelectQualityMode,
   dubOptions = [],
   activeDubSubjectId,
   onSelectDubSubject,
   prevEpisode,
   nextEpisode,
   onSwitchEpisode,
+  selectedHeight,
+  setSelectedHeight,
   onBack,
 }: NetflixPlayerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -122,8 +132,6 @@ export function NetflixPlayer({
   const feedbackTimerRef = useRef<number | null>(null);
   const seekSeqRef = useRef(0);
   const seekDebounceTimerRef = useRef<number | null>(null);
-  const seekStatusAbortRef = useRef<AbortController | null>(null);
-  const queuedTranscodeSeekRef = useRef<number | null>(null);
   const wasPlayingBeforeSeekRef = useRef(true);
   const awaitingNewFrameRef = useRef(false);
   const frameCallbackIdRef = useRef<number | null>(null);
@@ -141,6 +149,15 @@ export function NetflixPlayer({
 
   const sessionExt = session as PreparePlaySession;
   const effectiveResumeSecs = sessionExt.resume_position_secs ?? initialTimeSecs;
+  const sessionSourceHeight = sessionExt.source_height ?? null;
+  const sessionHlsHeights = sessionExt.hls_heights;
+  const sessionQualityMode = sessionExt.quality_mode ?? null;
+  const isMultiRenditionHls =
+    session.mode === "hls_transcode" && (sessionHlsHeights?.length ?? 0) > 1;
+  const initialAbrMaxHeight =
+    isMultiRenditionHls && sessionHlsHeights
+      ? Math.min(...sessionHlsHeights)
+      : Infinity;
 
   const currentTimeRef = useRef(effectiveResumeSecs);
   const durationRef = useRef(session.duration_secs ?? 0);
@@ -158,6 +175,8 @@ export function NetflixPlayer({
   const seekingTranscodeRef = useRef(false);
 
   const [playUrl, setPlayUrl] = useState(session.play_url);
+  const playUrlRef = useRef(playUrl);
+  playUrlRef.current = playUrl;
   const [startOffset, setStartOffset] = useState(session.start_offset_secs);
   const [activeGeneration, setActiveGeneration] = useState(sessionExt.generation ?? 1);
   const [freezeVisible, setFreezeVisible] = useState(false);
@@ -181,8 +200,12 @@ export function NetflixPlayer({
   const [shakaAudioTracks, setShakaAudioTracks] = useState<shaka.extern.AudioTrack[]>([]);
   const [shakaTextTracks, setShakaTextTracks] = useState<shaka.extern.TextTrack[]>([]);
   const [variantTracks, setVariantTracks] = useState<shaka.extern.Track[]>([]);
-  const [abrEnabled, setAbrEnabled] = useState(true);
-  const [selectedHeight, setSelectedHeight] = useState<number | null>(null);
+  const ceilingRef = useRef(360);
+  const stableSinceRef = useRef(0);
+  const [showSpinner, setShowSpinner] = useState(false);
+  const [tapToStart, setTapToStart] = useState(false);
+  const bufferExpandedRef = useRef(false);
+  const lastStepRef = useRef(0);
   const [nativeHeight, setNativeHeight] = useState<number | null>(null);
 
   const [activeSubtitleId, setActiveSubtitleId] = useState<string | null>(() => {
@@ -230,7 +253,16 @@ export function NetflixPlayer({
     }, 3000);
   }, []);
 
-  // Clear timers and pending seek status requests on unmount
+  const startPlayback = useCallback((video: HTMLVideoElement) => {
+    void video.play().catch((err: unknown) => {
+      if (err instanceof DOMException && err.name === "NotAllowedError") {
+        setBuffering(false);
+        setTapToStart(true);
+      }
+    });
+  }, []);
+
+  // Clear pending timers on unmount
   useEffect(() => {
     return () => {
       if (idleTimerRef.current !== null) {
@@ -244,10 +276,6 @@ export function NetflixPlayer({
       if (seekDebounceTimerRef.current !== null) {
         window.clearTimeout(seekDebounceTimerRef.current);
         seekDebounceTimerRef.current = null;
-      }
-      if (seekStatusAbortRef.current) {
-        seekStatusAbortRef.current.abort();
-        seekStatusAbortRef.current = null;
       }
     };
   }, []);
@@ -279,15 +307,10 @@ export function NetflixPlayer({
     prevSessionIdRef.current = session.session_id;
     const nextResume = (session as PreparePlaySession).resume_position_secs ?? initialTimeRef.current;
 
-    if (seekStatusAbortRef.current) {
-      seekStatusAbortRef.current.abort();
-      seekStatusAbortRef.current = null;
-    }
     if (seekDebounceTimerRef.current !== null) {
       window.clearTimeout(seekDebounceTimerRef.current);
       seekDebounceTimerRef.current = null;
     }
-    queuedTranscodeSeekRef.current = null;
     seekSeqRef.current += 1;
     awaitingNewFrameRef.current = false;
     setFreezeVisible(false);
@@ -304,8 +327,9 @@ export function NetflixPlayer({
     setVariantTracks([]);
     setShakaAudioTracks([]);
     setShakaTextTracks([]);
-    setAbrEnabled(true);
-    setSelectedHeight(null);
+    seekingTranscodeRef.current = false;
+    setSeekingLabel(null);
+    setTapToStart(false);
     userPickedSubRef.current = false;
     lastProgressRef.current = { time: nextResume, at: Date.now() };
 
@@ -523,7 +547,7 @@ export function NetflixPlayer({
       video.src = targetUrl;
       video.load();
       applyMediaPrefs();
-      video.play().catch(() => undefined);
+      startPlayback(video);
     };
 
     const isPlainProgressive =
@@ -545,27 +569,35 @@ export function NetflixPlayer({
       shakaRef.current = player;
 
       const isGeneratedHls = session.mode === "hls_transcode";
+      // fMP4 timestamps already align all generated renditions. Appending by
+      // arrival order can move replacement audio past the retained video.
+      if (isGeneratedHls) player.configure({ manifest: { hls: { sequenceMode: false } } });
       player.configure({
         streaming: isGeneratedHls
           ? {
-              bufferingGoal: 20,
+              bufferingGoal: 6,
               rebufferingGoal: 0.5,
               bufferBehind: 60,
               segmentPrefetchLimit: 2,
               retryParameters: { maxAttempts: 4, baseDelay: 250, backoffFactor: 1.6 },
             }
           : {
-              bufferingGoal: 45,
-              rebufferingGoal: 1.5,
+              bufferingGoal: 6,
+              rebufferingGoal: 0.5,
               bufferBehind: 45,
               segmentPrefetchLimit: 3,
               retryParameters: { maxAttempts: 4, baseDelay: 500, backoffFactor: 1.8 },
             },
         abr: {
           enabled: true,
-          defaultBandwidthEstimate: 450_000,
+          defaultBandwidthEstimate: 350_000,
+          useNetworkInformation: false,
+          advanced: { fastHalfLife: 1.5, slowHalfLife: 3 },
+          clearBufferSwitch: isGeneratedHls,
+          safeMarginSwitch: 4,
+          restrictions: { maxHeight: initialAbrMaxHeight },
           switchInterval: 2,
-          bandwidthUpgradeTarget: 0.8,
+          bandwidthUpgradeTarget: 0.72,
           bandwidthDowngradeTarget: 0.9,
         },
       });
@@ -605,7 +637,7 @@ export function NetflixPlayer({
             errDetail?.message ??
               (code !== undefined ? `Shaka error ${code}` : "Playback error"),
           );
-          loadDirectFallback(video.currentSrc || apiUrl(session.play_url));
+          loadDirectFallback(apiUrl(playUrlRef.current));
         }
       };
 
@@ -653,7 +685,7 @@ export function NetflixPlayer({
         video.load();
       }
     };
-  }, [session.session_id, session.mode]);
+  }, [session.session_id, session.mode, startPlayback]);
 
   // Effect 2: Load each generation URL onto the EXISTING attached Shaka instance (no teardown/reattach).
   useEffect(() => {
@@ -661,7 +693,7 @@ export function NetflixPlayer({
     if (!video) return;
     const isPlainProgressive =
       !playUrl.includes(".m3u8") && !playUrl.includes(".mpd") && session.mode === "shaka";
-    if (!shaka.Player.isBrowserSupported() || isPlainProgressive) return;
+    if (isPlainProgressive) return;
 
     let cancelled = false;
     const myLoadGen = ++loadGenRef.current;
@@ -670,8 +702,9 @@ export function NetflixPlayer({
         ? initialTimeRef.current
         : null;
 
+    const loadEpoch = seekSeqRef.current;
     const completeFreezeReveal = () => {
-      if (cancelled || myLoadGen !== loadGenRef.current) return;
+      if (cancelled || myLoadGen !== loadGenRef.current || loadEpoch !== seekSeqRef.current) return;
       awaitingNewFrameRef.current = false;
       seekingTranscodeRef.current = false;
       setFreezeVisible(false);
@@ -700,7 +733,18 @@ export function NetflixPlayer({
 
     const loadIntoPlayer = async () => {
       const player = await shakaAttachPromiseRef.current;
-      if (!player || cancelled || myLoadGen !== loadGenRef.current) return;
+      if (cancelled || myLoadGen !== loadGenRef.current) return;
+      if (!player) {
+        // iPhone Safari without MediaSource uses native HLS for every generation.
+        if (awaitingNewFrameRef.current) {
+          video.src = apiUrl(playUrl);
+          video.load();
+          if (wasPlayingBeforeSeekRef.current) startPlayback(video);
+          scheduleFirstFrameReveal();
+          window.setTimeout(completeFreezeReveal, 1500);
+        }
+        return;
+      }
 
       const applyMediaPrefs = () => {
         video.volume = volumeRef.current;
@@ -718,10 +762,19 @@ export function NetflixPlayer({
       try {
         // Explicitly pass 0 for hls_transcode so Shaka starts at segment 0 instead of an EVENT live edge.
         const resolvedPlayUrl = apiUrl(playUrl);
-        const loadStartTime = session.mode === "hls_transcode" ? 0 : (seekTarget ?? undefined);
+        const loadStartTime = session.mode === "hls_transcode" ? (pendingSeekRef.current ?? 0) : (seekTarget ?? undefined);
         const mimeType = resolvedPlayUrl.includes(".m3u8") ? "application/vnd.apple.mpegurl" : undefined;
+        bufferExpandedRef.current = false;
+        lastStepRef.current = 0;
+        ceilingRef.current = Number.isFinite(initialAbrMaxHeight) ? initialAbrMaxHeight : 2160;
+        stableSinceRef.current = 0;
+        player.configure({
+          preferredAudioLanguage: preferredAudioLangRef.current ?? "",
+          abr: { restrictions: { maxHeight: initialAbrMaxHeight } },
+          streaming: { bufferingGoal: 6, rebufferingGoal: 0.5 },
+        });
         await player.load(resolvedPlayUrl, loadStartTime, mimeType);
-        if (cancelled || myLoadGen !== loadGenRef.current) return;
+        if (cancelled || myLoadGen !== loadGenRef.current || loadEpoch !== seekSeqRef.current) return;
 
         pendingSeekRef.current = null;
         applyMediaPrefs();
@@ -741,14 +794,14 @@ export function NetflixPlayer({
                 )
               : undefined;
           const targetTrack = exactMatch ?? langMatch;
-          if (targetTrack) {
+          if (targetTrack && !targetTrack.active) {
             player.selectAudioTrack(targetTrack);
           }
         }
 
         syncTracks();
         if (wasPlayingBeforeSeekRef.current) {
-          video.play().catch(() => undefined);
+          startPlayback(video);
         }
         if (awaitingNewFrameRef.current) {
           if (wasPlayingBeforeSeekRef.current) {
@@ -759,7 +812,7 @@ export function NetflixPlayer({
           }
         }
       } catch (err) {
-        if (cancelled || myLoadGen !== loadGenRef.current) return;
+        if (cancelled || myLoadGen !== loadGenRef.current || loadEpoch !== seekSeqRef.current) return;
         const code = (err as { code?: number })?.code;
         if (code === 7000) return;
         completeFreezeReveal();
@@ -767,7 +820,7 @@ export function NetflixPlayer({
         video.load();
         applyMediaPrefs();
         if (wasPlayingBeforeSeekRef.current) {
-          video.play().catch(() => undefined);
+          startPlayback(video);
         }
       }
     };
@@ -784,16 +837,32 @@ export function NetflixPlayer({
         frameCallbackIdRef.current = null;
       }
     };
-  }, [playUrl, session.mode, session.session_id]);
+  }, [playUrl, session.mode, session.session_id, startPlayback]);
 
-  // Keep fullscreen listener synced
   useEffect(() => {
+    if (!buffering) {
+      setShowSpinner(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowSpinner(true), 350);
+    return () => window.clearTimeout(timer);
+  }, [buffering]);
+
+  useEffect(() => {
+    const video = videoRef.current;
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onNativeStart = () => setIsFullscreen(true);
+    const onNativeEnd = () => setIsFullscreen(false);
     document.addEventListener("fullscreenchange", onFs);
-    return () => document.removeEventListener("fullscreenchange", onFs);
+    video?.addEventListener("webkitbeginfullscreen", onNativeStart);
+    video?.addEventListener("webkitendfullscreen", onNativeEnd);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFs);
+      video?.removeEventListener("webkitbeginfullscreen", onNativeStart);
+      video?.removeEventListener("webkitendfullscreen", onNativeEnd);
+    };
   }, []);
 
-  // Periodic watch progress sync to MovieBox-Tui history (uses refs so timeupdate never thrashes HTTP/disk)
   const persistProgress = useCallback(
     (forceCompleted = false) => {
       if (!subjectId) return;
@@ -899,10 +968,6 @@ export function NetflixPlayer({
       const v = videoRef.current;
       if (!v) return;
       const seq = ++seekSeqRef.current;
-      if (seekStatusAbortRef.current) {
-        seekStatusAbortRef.current.abort();
-        seekStatusAbortRef.current = null;
-      }
       if (seekDebounceTimerRef.current !== null) {
         window.clearTimeout(seekDebounceTimerRef.current);
         seekDebounceTimerRef.current = null;
@@ -923,8 +988,9 @@ export function NetflixPlayer({
             }
           }
         }
-        if (inBrowserBuffer) {
-          queuedTranscodeSeekRef.current = null;
+        if (!seekingTranscodeRef.current && (inBrowserBuffer ||
+            (relative >= 0 && bufferedAhead(v.seekable, relative) > 1.5))) {
+          setSeekingLabel(null);
           v.currentTime = relative;
           setCurrentTime(clamped);
           return;
@@ -934,19 +1000,12 @@ export function NetflixPlayer({
         setSeekingLabel(`Seeking to ${formatTime(clamped)}...`);
         setCurrentTime(clamped);
 
-        if (seekingTranscodeRef.current) {
-          // Latest-target-wins queue for rapid scrubbing while FFmpeg restarts.
-          queuedTranscodeSeekRef.current = clamped;
-          return;
-        }
-
-        const commitRemoteSeek = async (initialTarget: number, initialEpoch: number) => {
-          if (initialEpoch !== seekSeqRef.current || sessionIdRef.current !== activeSessionId) {
-            return;
-          }
-          let nextTarget: number | null = initialTarget;
-          let nextEpoch = initialEpoch;
-          wasPlayingBeforeSeekRef.current = !v.paused;
+        // A newer epoch interrupts the older FFmpeg readiness wait on the server.
+        // Ignore its eventual response and retain the original play/pause intent.
+        const commitRemoteSeek = async () => {
+          const stale = () => seq !== seekSeqRef.current || sessionIdRef.current !== activeSessionId;
+          if (stale()) return;
+          if (!seekingTranscodeRef.current) wasPlayingBeforeSeekRef.current = !v.paused;
           seekingTranscodeRef.current = true;
           setBuffering(true);
           setPlayerError(null);
@@ -969,59 +1028,37 @@ export function NetflixPlayer({
 
           let switchedGeneration = false;
           try {
-            while (nextTarget !== null && sessionIdRef.current === activeSessionId) {
-              const seekTarget = nextTarget;
-              const epoch = nextEpoch;
-              queuedTranscodeSeekRef.current = null;
-              setSeekingLabel(`Seeking to ${formatTime(seekTarget)}...`);
-              const res = await api.seekTranscode(activeSessionId, seekTarget, epoch);
-              if (sessionIdRef.current !== activeSessionId) return;
-
-              const queued = queuedTranscodeSeekRef.current as number | null;
-              if (queued !== null && Math.abs(queued - seekTarget) > 1) {
-                nextTarget = queued;
-                nextEpoch = seekSeqRef.current;
-                continue;
-              }
-              queuedTranscodeSeekRef.current = null;
-
-              if (res.action === "local" && typeof res.target_relative_secs === "number") {
-                setStartOffset(res.start_offset_secs);
-                if (typeof res.generation === "number") {
-                  setActiveGeneration(res.generation);
-                }
-                v.currentTime = res.target_relative_secs;
-                setCurrentTime(res.start_offset_secs + res.target_relative_secs);
-                currentTimeRef.current = res.start_offset_secs + res.target_relative_secs;
-                if (wasPlayingBeforeSeekRef.current) {
-                  v.play().catch(() => undefined);
-                }
-                switchedGeneration = false;
-                break;
-              }
-
-              awaitingNewFrameRef.current = true;
-              switchedGeneration = true;
-              if (typeof res.generation === "number") {
-                setActiveGeneration(res.generation);
-              }
-              setStartOffset(res.start_offset_secs);
-              setPlayUrl(res.master_url);
-              setCurrentTime(res.start_offset_secs);
-              currentTimeRef.current = res.start_offset_secs;
-              lastProgressRef.current = { time: 0, at: Date.now() };
-              nextTarget = null;
+            const res = await api.seekTranscode(activeSessionId, clamped, seq);
+            if (stale()) return;
+            const relativeTarget = res.target_relative_secs ?? 0;
+            const absoluteTarget = res.start_offset_secs + relativeTarget;
+            setCurrentTime(absoluteTarget);
+            currentTimeRef.current = absoluteTarget;
+            lastProgressRef.current = { time: relativeTarget, at: Date.now() };
+            if (res.action === "local" && res.generation === activeGeneration &&
+                !awaitingNewFrameRef.current && bufferedAhead(v.seekable, relativeTarget) > 0) {
+              v.currentTime = relativeTarget;
+              return;
             }
+            pendingSeekRef.current = relativeTarget;
+            awaitingNewFrameRef.current = true;
+            switchedGeneration = true;
+            setActiveGeneration(res.generation ?? activeGeneration);
+            setStartOffset(res.start_offset_secs);
+            setBufferedPct(0);
+            // A local result can be ahead of our last EVENT playlist refresh.
+            // Reload that generation at the target instead of seeking past its edge.
+            setPlayUrl(`${res.master_url}${res.master_url.includes("?") ? "&" : "?"}epoch=${seq}`);
           } catch (err) {
-            if (sessionIdRef.current === activeSessionId) {
+            if (!stale()) {
               const msg = err instanceof Error ? err.message : "Seek timed out";
               if (!msg.toLowerCase().includes("superseded")) {
                 flashBadge(`Seek failed: ${msg}`);
               }
             }
           } finally {
-            queuedTranscodeSeekRef.current = null;
-            if (!switchedGeneration) {
+            if (!stale() && !switchedGeneration) {
+              if (wasPlayingBeforeSeekRef.current && v.paused) void v.play().catch(() => undefined);
               awaitingNewFrameRef.current = false;
               seekingTranscodeRef.current = false;
               setFreezeVisible(false);
@@ -1033,7 +1070,7 @@ export function NetflixPlayer({
 
         seekDebounceTimerRef.current = window.setTimeout(() => {
           seekDebounceTimerRef.current = null;
-          void commitRemoteSeek(clamped, seq);
+          void commitRemoteSeek();
         }, 150);
         return;
       }
@@ -1041,7 +1078,7 @@ export function NetflixPlayer({
       v.currentTime = clamped;
       setCurrentTime(clamped);
     },
-    [duration, flashBadge, revealHud, session.mode, session.session_id, startOffset],
+    [duration, flashBadge, revealHud, session.mode, session.session_id, startOffset, activeGeneration],
   );
 
   const skipBy = useCallback(
@@ -1066,9 +1103,16 @@ export function NetflixPlayer({
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => undefined);
     } else {
-      el.requestFullscreen().catch(() => undefined);
+      const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+      const nativeFullscreen = () => {
+        if (video?.webkitEnterFullscreen) video.webkitEnterFullscreen();
+        else flashBadge("Fullscreen is unavailable in this browser");
+      };
+      if (el.requestFullscreen && document.fullscreenEnabled) {
+        void el.requestFullscreen().catch(nativeFullscreen);
+      } else nativeFullscreen();
     }
-  }, []);
+  }, [flashBadge]);
 
   // Up Next auto-play countdown trigger near end of episode
   const nearEnd = Boolean(
@@ -1221,7 +1265,8 @@ export function NetflixPlayer({
     const items: UnifiedAudioOption[] = [];
     if (shakaAudioTracks.length > 0) {
       shakaAudioTracks.forEach((tr, idx) => {
-        const probeMatch = session.audio_tracks[idx];
+        const sourceIndex = tr.label?.match(/^audio_(\d+)$/i)?.[1];
+        const probeMatch = session.audio_tracks[sourceIndex === undefined ? idx : Number(sourceIndex)];
         const rawLabel = tr.label && !/^audio_\d+$/i.test(tr.label) ? tr.label : "";
         const label =
           rawLabel ||
@@ -1233,9 +1278,7 @@ export function NetflixPlayer({
           trackKey: getAudioTrackKey(tr),
           trackIndex: idx,
           label,
-          sublabel: [probeMatch?.language?.toUpperCase(), tr.codecs ?? tr.mimeType]
-            .filter(Boolean)
-            .join(" · ") || undefined,
+          sublabel: probeMatch?.language?.toUpperCase(),
           active: tr.active,
           kind: "shaka",
         });
@@ -1274,95 +1317,94 @@ export function NetflixPlayer({
     return Array.from(hs).sort((a, b) => b - a);
   }, [variantTracks]);
 
-  const activeStream = useMemo(
-    () => streams.find((s) => s.release_key === activeReleaseKey) ?? null,
-    [streams, activeReleaseKey],
-  );
-
   const activeVariantHeight = useMemo(
     () => variantTracks.find((t) => t.active)?.height ?? null,
     [variantTracks],
   );
 
+  const playingTierHeight = useMemo(() => {
+    const raw = nativeHeight ?? activeVariantHeight;
+    return raw ? getDisplayTierHeight(raw, variantTracks) : null;
+  }, [nativeHeight, activeVariantHeight, variantTracks]);
+
   const qualityButtonLabel = useMemo(() => {
-    if (uniqueHeights.length === 1) {
-      return `Source · ${uniqueHeights[0]}p`;
+    if (sessionQualityMode === "original" && session.mode === "hls_transcode") {
+      const tier = sessionSourceHeight ?? playingTierHeight;
+      if (tier && tier >= 2160) return "4K";
+      return tier ? `${tier}p` : "Original";
     }
     if (uniqueHeights.length > 1) {
-      if (abrEnabled) {
-        return activeVariantHeight ? `Auto · ${activeVariantHeight}p` : "Auto";
+      if (selectedHeight) {
+        const tier = getDisplayTierHeight(selectedHeight, variantTracks);
+        return tier >= 2160 ? "≤ 4K" : `≤ ${tier}p`;
       }
-      return selectedHeight ? `${selectedHeight}p` : "Quality";
+      if (playingTierHeight) {
+        return playingTierHeight >= 2160 ? "Auto · 4K" : `Auto · ${playingTierHeight}p`;
+      }
+      return "Auto";
     }
-    if (activeStream?.quality) return activeStream.quality;
-    if (nativeHeight) return `${nativeHeight}p`;
+    if (playingTierHeight) {
+      return playingTierHeight >= 2160 ? "4K" : `${playingTierHeight}p`;
+    }
     return "Quality";
   }, [
-    uniqueHeights,
-    abrEnabled,
-    activeVariantHeight,
+    playingTierHeight,
     selectedHeight,
-    activeStream,
-    nativeHeight,
+    session.mode,
+    sessionQualityMode,
+    sessionSourceHeight,
+    uniqueHeights.length,
+    variantTracks,
   ]);
 
-  const modeBadgeLabel = useMemo(() => {
-    const pm = sessionExt.processing_mode?.toLowerCase() ?? "";
-    if (pm.includes("copy") || pm === "remux") return "FFmpeg HLS Copy";
-    if (pm.includes("transcode")) return "FFmpeg HLS Transcode";
-    if (session.mode === "hls_transcode") return "FFmpeg HLS Transcode";
-    return "Shaka Direct";
-  }, [session.mode, sessionExt.processing_mode]);
-
-  const handleSelectAutoAbr = useCallback(() => {
-    shakaRef.current?.configure({ abr: { enabled: true } });
-    setAbrEnabled(true);
-    setSelectedHeight(null);
-    setQualityMenuOpen(false);
-  }, []);
-
-  const handleSelectAbrHeight = useCallback(
-    (h: number) => {
-      const player = shakaRef.current;
-      const activeAudio = shakaAudioTracks.find((t) => t.active);
-      const heightMatches = variantTracks.filter((t) => t.height === h);
-      const match =
-        (activeAudio
-          ? heightMatches.find(
-              (t) =>
-                t.language === activeAudio.language &&
-                (t.label ?? "") === (activeAudio.label ?? ""),
-            ) ?? heightMatches.find((t) => t.language === activeAudio.language)
-          : undefined) ??
-        (preferredAudioLangRef.current
-          ? heightMatches.find(
-              (t) =>
-                t.language === preferredAudioLangRef.current ||
-                t.label === preferredAudioLangRef.current,
-            )
-          : undefined) ??
-        heightMatches[0];
-      if (player && match) {
-        player.configure({ abr: { enabled: false } });
-        player.selectVariantTrack(match, true);
-        setAbrEnabled(false);
-        setSelectedHeight(h);
+  useEffect(() => {
+    const video = videoRef.current;
+    const player = shakaRef.current;
+    if (!video || !player || !uniqueHeights.length) return;
+    const update = () => {
+      if (player !== shakaRef.current || seekingTranscodeRef.current) return;
+      const ahead = bufferedAhead(video.buffered, video.currentTime) / Math.max(0.1, video.playbackRate);
+      const now = performance.now();
+      const stable = stableSinceRef.current ? (now - stableSinceRef.current) / 1000 : 0;
+      const cap = nextCeiling(uniqueHeights, ceilingRef.current, selectedHeight, ahead, stable);
+      // Keep the opening queue short so low-resolution frames do not delay
+      // the first upgrade. Grow it once throughput and stability are known.
+      if (stable >= 4 && !bufferExpandedRef.current) {
+        bufferExpandedRef.current = true;
+        player.configure({ streaming: { bufferingGoal: 40, rebufferingGoal: 3 } });
       }
-      setQualityMenuOpen(false);
-    },
-    [shakaAudioTracks, variantTracks],
-  );
+      if (cap === ceilingRef.current || (cap > ceilingRef.current && now - lastStepRef.current < 1200)) return;
+      ceilingRef.current = cap;
+      lastStepRef.current = now;
+      player.configure({ abr: { restrictions: { maxHeight: cap } } });
+      // Apply a new cap immediately when safe. Keep the active language
+      // and a few seconds of playable frames while the next segments arrive.
+      const tracks = player.getVariantTracks();
+      const current = tracks.find(t => t.active);
+      if (!current?.height || current.height === cap) return;
+      const target = tracks.find(t => t.height === cap && t.audioId === current.audioId &&
+        t.language === current.language);
+      if (!target) return;
+      const canUpgrade = target.bandwidth > 0 &&
+        target.bandwidth * video.playbackRate <= player.getStats().estimatedBandwidth * 0.72;
+      if (current.height > cap || canUpgrade) {
+        player.configure({ abr: { enabled: false } });
+        try {
+          player.selectVariantTrack(target, ahead > 4, 3);
+        } finally {
+          player.configure({ abr: { enabled: true } });
+        }
+      }
+    };
+    update();
+    const timer = window.setInterval(update, 500);
+    return () => window.clearInterval(timer);
+  }, [uniqueHeights, selectedHeight, playUrl]);
 
-  const handleSelectQualityStream = useCallback(
-    (s: StreamOption) => {
-      setQualityMenuOpen(false);
-      setAudioMenuOpen(false);
-      if (s.release_key === activeReleaseKey || !onSelectStream) return;
-      flashBadge(`Switching to ${s.quality}...`);
-      onSelectStream(s, currentTimeRef.current);
-    },
-    [activeReleaseKey, flashBadge, onSelectStream],
-  );
+  const selectQuality = (height: number | null) => {
+    setSelectedHeight(height);
+    setQualityMenuOpen(false);
+  };
 
   const handleSelectAudio = (opt: UnifiedAudioOption) => {
     if (opt.kind === "dub") {
@@ -1378,7 +1420,8 @@ export function NetflixPlayer({
     if (track) {
       preferredAudioIdRef.current = getAudioTrackKey(track);
       preferredAudioLangRef.current = track.language || track.label || null;
-      player.selectAudioTrack(track);
+      if (!track.active) player.selectAudioTrack(track, 2);
+      setAudioMenuOpen(false);
       setShakaAudioTracks(player.getAudioTracks());
       flashBadge(`Audio: ${opt.label}`);
     }
@@ -1405,6 +1448,7 @@ export function NetflixPlayer({
     <div
       ref={containerRef}
       onMouseMove={revealHud}
+      onTouchStart={revealHud}
       onClick={() => {
         if (qualityMenuOpen || speedMenuOpen || audioMenuOpen) {
           setQualityMenuOpen(false);
@@ -1414,21 +1458,32 @@ export function NetflixPlayer({
         }
         togglePlay();
       }}
-      onDoubleClick={toggleFullscreen}
-      className="relative flex h-screen w-screen select-none items-center justify-center overflow-hidden bg-black"
+      onDoubleClick={e => {
+        if (e.target === videoRef.current) toggleFullscreen();
+      }}
+      className="stream-player fixed inset-0 flex select-none items-center justify-center overflow-hidden bg-black"
     >
       <video
         ref={videoRef}
         playsInline
         crossOrigin={API_BASE ? "use-credentials" : "anonymous"}
-        className="h-full w-full object-contain"
+        className="absolute inset-0 h-full w-full object-contain"
+        onResize={e => setNativeHeight(e.currentTarget.videoHeight || null)}
         onPlay={() => {
+          setTapToStart(false);
           setPlaying(true);
           setFatalError(null);
         }}
         onPause={() => setPlaying(false)}
-        onWaiting={() => setBuffering(true)}
+        onWaiting={() => {
+          stableSinceRef.current = 0;
+          setBuffering(true);
+        }}
         onPlaying={() => {
+          if (!stableSinceRef.current) stableSinceRef.current = performance.now();
+          if (shakaRef.current && shakaRef.current.getVariantTracks().length < 2) {
+            shakaRef.current.configure({ streaming: { bufferingGoal: 40, rebufferingGoal: 3 } });
+          }
           setBuffering(false);
           setFatalError(null);
           lastProgressRef.current.at = Date.now();
@@ -1475,7 +1530,7 @@ export function NetflixPlayer({
           setBuffering(false);
         }}
         onTimeUpdate={(e) => {
-          if (seekingTranscodeRef.current) return;
+          if (seekingTranscodeRef.current || seekDebounceTimerRef.current !== null) return;
           const v = e.currentTarget;
           if (Math.abs(v.currentTime - lastProgressRef.current.time) > 0.05) {
             lastProgressRef.current = { time: v.currentTime, at: Date.now() };
@@ -1515,8 +1570,17 @@ export function NetflixPlayer({
         onAssFallback={() => flashBadge("ASS renderer unavailable — using VTT fallback")}
       />
 
+      {tapToStart && !fatalError && (
+        <button type="button" aria-label="Start playback" onClick={e => {
+          e.stopPropagation();
+          if (videoRef.current) startPlayback(videoRef.current);
+        }} className="absolute z-20 rounded-full bg-black/75 p-5 text-white">
+          <Play className="h-9 w-9 fill-current" />
+        </button>
+      )}
+
       {/* Buffering & Fatal Mirror Failover Card */}
-      {(buffering || switchingStream || seekingLabel) && !fatalError && (
+      {(showSpinner || switchingStream || seekingLabel) && !fatalError && (
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
           <div className="flex items-center gap-2.5 rounded-full bg-black/70 px-5 py-3 text-sm font-medium text-white backdrop-blur-md">
             <Loader2 className="h-5 w-5 animate-spin text-[#E50914]" />
@@ -1592,13 +1656,13 @@ export function NetflixPlayer({
       {/* Top Gradient HUD */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`absolute inset-x-0 top-0 z-30 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/45 to-transparent px-6 py-5 transition-opacity duration-300 ${
+        className={`stream-top absolute inset-x-0 top-0 z-30 flex items-center justify-between bg-gradient-to-b from-black/90 via-black/45 to-transparent px-6 py-5 transition-opacity duration-300 ${
           hudVisible || !playing || audioMenuOpen || qualityMenuOpen || speedMenuOpen
             ? "opacity-100"
             : "pointer-events-none opacity-0"
         }`}
       >
-        <div className="flex items-center gap-4">
+        <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
             onClick={() => {
@@ -1611,12 +1675,12 @@ export function NetflixPlayer({
             Back
           </button>
 
-          <div>
-            <h1 className="font-display text-lg font-bold text-white drop-shadow md:text-xl">
+          <div className="min-w-0">
+            <h1 className="truncate font-display text-base font-bold text-white drop-shadow md:text-xl">
               {title}
             </h1>
             {subtitleLabel && (
-              <p className="font-mono-tech text-xs text-[#D4D4D8]">{subtitleLabel}</p>
+              <p className="truncate font-mono-tech text-xs text-[#D4D4D8]">{subtitleLabel}</p>
             )}
           </div>
         </div>
@@ -1625,13 +1689,9 @@ export function NetflixPlayer({
           {session.is_preview_sample && (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1 font-mono-tech text-xs font-semibold text-amber-300 backdrop-blur-md">
               <AlertTriangle className="h-3.5 w-3.5" />
-              15m Upstream Sample
+              Preview
             </span>
           )}
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/60 px-3 py-1 font-mono-tech text-xs text-[#D4D4D8] backdrop-blur-md">
-            <Sparkles className="h-3 w-3 text-[#E50914]" />
-            {modeBadgeLabel}
-          </span>
         </div>
       </div>
 
@@ -1654,32 +1714,13 @@ export function NetflixPlayer({
         styles={styles}
         onUpdateStyle={updateStyle}
         onResetStyles={resetStyles}
-        qualitySlot={
-          (streams.length > 0 || uniqueHeights.length > 0 || nativeHeight !== null) && (
-            <QualitySelectorList
-              compact
-              streams={streams}
-              activeReleaseKey={activeReleaseKey}
-              switchingStream={switchingStream}
-              onSelectStream={handleSelectQualityStream}
-              uniqueHeights={uniqueHeights}
-              variantTracks={variantTracks}
-              abrEnabled={abrEnabled}
-              selectedHeight={selectedHeight}
-              activeAbrHeight={activeVariantHeight}
-              nativeHeight={nativeHeight}
-              onSelectAutoAbr={handleSelectAutoAbr}
-              onSelectAbrHeight={handleSelectAbrHeight}
-            />
-          )
-        }
       />
 
       {/* Bottom Netflix HUD Bar */}
       <div
         ref={bottomBarRef}
         onClick={(e) => e.stopPropagation()}
-        className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black via-black/80 to-transparent px-6 pb-5 pt-10 transition-opacity duration-300 ${
+        className={`stream-bottom absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black via-black/80 to-transparent px-6 pb-5 pt-10 transition-opacity duration-300 ${
           hudVisible || !playing || audioMenuOpen || qualityMenuOpen || speedMenuOpen
             ? "opacity-100"
             : "pointer-events-none opacity-0"
@@ -1694,7 +1735,7 @@ export function NetflixPlayer({
           onSeek={handleSeek}
         />
 
-        <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="stream-actions flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 sm:gap-3">
             <button
               type="button"
@@ -1713,7 +1754,7 @@ export function NetflixPlayer({
               className="flex h-9 items-center gap-1 rounded-full px-2.5 text-xs font-semibold text-white hover:bg-white/10"
             >
               <RotateCcw className="h-4 w-4" />
-              <span>10s</span>
+              <span className="hidden lg:inline">10s</span>
             </button>
 
             <button
@@ -1723,7 +1764,7 @@ export function NetflixPlayer({
               title="Forward 10s (L / Right Arrow)"
               className="flex h-9 items-center gap-1 rounded-full px-2.5 text-xs font-semibold text-white hover:bg-white/10"
             >
-              <span>10s</span>
+              <span className="hidden lg:inline">10s</span>
               <RotateCw className="h-4 w-4" />
             </button>
 
@@ -1735,7 +1776,7 @@ export function NetflixPlayer({
                 className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/15"
               >
                 <SkipBack className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Prev Ep</span>
+                <span className="hidden lg:inline">Prev Ep</span>
               </button>
             )}
 
@@ -1746,12 +1787,12 @@ export function NetflixPlayer({
                 title={`Next: S${nextEpisode.season}E${nextEpisode.number} ${nextEpisode.title ?? ""}`}
                 className="flex items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#E50914] hover:border-[#E50914]"
               >
-                <span className="hidden sm:inline">Next Ep</span>
+                <span className="hidden lg:inline">Next Ep</span>
                 <SkipForward className="h-3.5 w-3.5" />
               </button>
             )}
 
-            <div className="hidden items-center gap-2 pl-2 sm:flex">
+            <div className="hidden items-center gap-2 pl-2 lg:flex">
               <button
                 type="button"
                 onClick={toggleMute}
@@ -1780,15 +1821,15 @@ export function NetflixPlayer({
               />
             </div>
 
-            <span className="ml-2 font-mono-tech text-xs text-[#D4D4D8]">
+            <span className="stream-time font-mono-tech text-xs text-[#D4D4D8]">
               {formatTime(currentTime)} <span className="text-[#71717A]">/ {formatTime(duration)}</span>
             </span>
           </div>
 
           <div className="flex items-center gap-2">
             {/* Quality Selector (shown for ABR variants, provider stream releases, and native height) */}
-            {(streams.length > 0 || uniqueHeights.length > 0 || nativeHeight !== null) && (
-              <div className="relative">
+            {(uniqueHeights.length > 0 || nativeHeight !== null || streams.length > 0 || (sessionSourceHeight ?? 0) > 0) && (
+              <div>
                 <button
                   type="button"
                   aria-label="Video Quality"
@@ -1807,20 +1848,37 @@ export function NetflixPlayer({
                   <span>{qualityButtonLabel}</span>
                 </button>
                 {qualityMenuOpen && (
-                  <div className="absolute bottom-11 right-0 z-40 w-72 overflow-hidden rounded-2xl border border-white/15 bg-[#131317]/95 p-3 shadow-2xl backdrop-blur-2xl sm:w-80">
+                  <div className="stream-quality absolute z-40 w-72 max-w-[calc(100vw-24px)] overflow-y-auto rounded-2xl border border-white/15 bg-[#131317]/95 p-3 shadow-2xl backdrop-blur-2xl">
                     <QualitySelectorList
                       streams={streams}
                       activeReleaseKey={activeReleaseKey}
                       switchingStream={switchingStream}
-                      onSelectStream={handleSelectQualityStream}
+                      onSelectStream={
+                        onSelectStream
+                          ? (stream) => {
+                              setQualityMenuOpen(false);
+                              onSelectStream(stream, currentTimeRef.current);
+                            }
+                          : undefined
+                      }
                       uniqueHeights={uniqueHeights}
                       variantTracks={variantTracks}
-                      abrEnabled={abrEnabled}
                       selectedHeight={selectedHeight}
                       activeAbrHeight={activeVariantHeight}
                       nativeHeight={nativeHeight}
-                      onSelectAutoAbr={handleSelectAutoAbr}
-                      onSelectAbrHeight={handleSelectAbrHeight}
+                      sessionSourceHeight={sessionSourceHeight}
+                      sessionQualityMode={sessionQualityMode}
+                      isHlsTranscode={session.mode === "hls_transcode"}
+                      onSelectAutoAbr={() => selectQuality(null)}
+                      onSelectAbrHeight={selectQuality}
+                      onSelectQualityMode={
+                        onSelectQualityMode
+                          ? (mode, ceilingHeight) => {
+                              setQualityMenuOpen(false);
+                              onSelectQualityMode(mode, ceilingHeight, currentTimeRef.current);
+                            }
+                          : undefined
+                      }
                     />
                   </div>
                 )}
@@ -1842,7 +1900,7 @@ export function NetflixPlayer({
                 {playbackRate}x
               </button>
               {speedMenuOpen && (
-                <div className="absolute bottom-11 right-0 w-24 overflow-hidden rounded-xl border border-white/15 bg-[#131317] p-1 shadow-2xl">
+                <div className="absolute bottom-[calc(100%+2.5rem)] right-0 z-40 w-24 overflow-hidden rounded-xl border border-white/15 bg-[#131317] p-1 shadow-2xl">
                   {SPEEDS.map((sp) => (
                     <button
                       key={sp}
@@ -1879,7 +1937,7 @@ export function NetflixPlayer({
               }`}
             >
               <Subtitles className="h-4 w-4" />
-              <span className="hidden sm:inline">Audio &amp; Subs</span>
+              <span className="hidden lg:inline">Audio &amp; Subs</span>
             </button>
 
             <button

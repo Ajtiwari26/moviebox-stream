@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import { Check, Minus, Plus, RotateCcw, Subtitles, Volume2, X } from "lucide-react";
 import type {
   AudioDubOption,
@@ -32,7 +31,6 @@ interface AudioSubtitleMenuProps {
     value: SubtitleStyleSettings[K],
   ) => void;
   onResetStyles: () => void;
-  qualitySlot?: ReactNode;
   dubs?: AudioDubOption[];
 }
 
@@ -54,20 +52,19 @@ export function AudioSubtitleMenu({
   styles,
   onUpdateStyle,
   onResetStyles,
-  qualitySlot,
 }: AudioSubtitleMenuProps) {
   if (!open) return null;
 
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="absolute bottom-20 right-4 z-40 w-[min(92vw,700px)] overflow-hidden rounded-2xl border border-white/15 bg-[#131317]/95 shadow-2xl backdrop-blur-2xl"
+      className="stream-audio absolute z-40 overflow-hidden rounded-2xl border border-white/15 bg-[#131317]/95 shadow-2xl backdrop-blur-2xl"
     >
       <div className="flex items-center justify-between border-b border-white/10 px-5 py-3">
         <div className="flex items-center gap-2">
           <Subtitles className="h-4 w-4 text-[#E50914]" />
           <span className="font-display text-sm font-bold text-white">
-            Quality, Audio &amp; Subtitles
+            Audio &amp; Subtitles
           </span>
         </div>
         <button
@@ -80,10 +77,9 @@ export function AudioSubtitleMenu({
         </button>
       </div>
 
-      <div className="grid max-h-[72vh] grid-cols-1 divide-y divide-white/10 overflow-y-auto md:grid-cols-2 md:divide-x md:divide-y-0">
+      <div className="grid max-h-[min(72dvh,calc(100dvh-10rem-env(safe-area-inset-bottom)-env(safe-area-inset-top)))] grid-cols-1 divide-y divide-white/10 overflow-y-auto md:grid-cols-2 md:divide-x md:divide-y-0">
         {/* Left: Quality, Audio & Subtitle Tracks */}
         <div className="space-y-4 p-4">
-          {qualitySlot}
           <div>
             <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
               <Volume2 className="h-3.5 w-3.5 text-[#E50914]" />

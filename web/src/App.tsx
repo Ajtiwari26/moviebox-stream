@@ -1,7 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Home, RotateCcw } from "lucide-react";
 import { BrowserRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { api, subscribeDownloadEvents } from "./api/client";
+import { api, subscribeDownloadEvents, type AuthStatusResponse } from "./api/client";
 import type { DownloadJob } from "./types/api";
 import { normalizeProviderKey } from "./utils/format";
 import { AuthGate } from "./components/AuthGate";
@@ -89,7 +89,8 @@ function countActiveDownloads(map: Map<string, DownloadJob["status"]>): number {
   return count;
 }
 
-function AppShell() {
+function AppShell({ account }: { account: AuthStatusResponse | null }) {
+  const viewer = Boolean(account?.viewer);
   const location = useLocation();
   const navigate = useNavigate();
   const isWatchRoute = location.pathname.startsWith("/watch/");
@@ -111,6 +112,7 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
+    if (viewer) return;
     api
       .getConfig()
       .then((res) => setProvider(normalizeProviderKey(res.active_provider_key)))
@@ -160,13 +162,14 @@ function AppShell() {
   const handleChangeProvider = (next: string) => {
     const normalized = normalizeProviderKey(next);
     setProvider(normalized);
-    api.updateConfig({ active_provider: normalized }).catch(() => undefined);
+    if (!viewer) api.updateConfig({ active_provider: normalized }).catch(() => undefined);
   };
 
   return (
     <div className="min-h-screen bg-[#0B0B0F] text-[#F5F5F7]">
       {!isWatchRoute && (
         <Navbar
+          viewer={viewer}
           activeProvider={provider}
           onChangeProvider={handleChangeProvider}
           onOpenSearch={() => setSearchOpen(true)}
@@ -178,12 +181,12 @@ function AppShell() {
       <RouteErrorBoundary resetKey={location.pathname} onGoHome={() => navigate("/")}>
         <Routes>
           <Route path="/" element={<HomePage />} />
-          <Route path="/details/:provider/:id" element={<DetailsPage />} />
+          <Route path="/details/:provider/:id" element={<DetailsPage viewer={viewer} />} />
           <Route path="/watch/:provider/:id" element={<WatchPage />} />
-          <Route path="/live" element={<LiveTvPage />} />
+          <Route path="/live" element={<LiveTvPage viewer={viewer} />} />
           <Route path="/favorites" element={<FavoritesPage />} />
-          <Route path="/downloads" element={<DownloadsPage onJobsChange={syncDownloadsList} />} />
-          <Route path="/addons" element={<AddonsPage />} />
+          <Route path="/downloads" element={viewer ? <HomePage /> : <DownloadsPage onJobsChange={syncDownloadsList} />} />
+          <Route path="/addons" element={viewer ? <HomePage /> : <AddonsPage />} />
         </Routes>
       </RouteErrorBoundary>
 
@@ -193,12 +196,13 @@ function AppShell() {
         onClose={() => setSearchOpen(false)}
         onSelectProvider={handleChangeProvider}
       />
-      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsModal account={account} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   );
 }
 
 export function App() {
+  const [account, setAccount] = useState<AuthStatusResponse | null>(null);
   const [authState, setAuthState] = useState<"checking" | "ready" | "required">("checking");
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -208,11 +212,12 @@ export function App() {
     api
       .getAuthStatus()
       .then((res) => {
+        setAccount(res);
         setAuthState(res.auth_required && !res.authenticated ? "required" : "ready");
       })
       .catch((err) => {
         setAuthError(err instanceof Error ? err.message : "Backend unavailable");
-        setAuthState("ready");
+        setAuthState("required");
       });
   }, []);
 
@@ -232,17 +237,17 @@ export function App() {
   }
 
   if (authState === "required") {
-    return <AuthGate onAuthenticated={() => setAuthState("ready")} />;
+    if (authError) return (
+      <div className="grid min-h-dvh place-content-center gap-4 text-center">
+        <p>{authError}</p><button type="button" onClick={checkAuth}>Reconnect</button>
+      </div>
+    );
+    return <AuthGate status={account} onAuthenticated={checkAuth} />;
   }
 
   return (
     <BrowserRouter>
-      {authError && (
-        <div className="bg-amber-500/15 px-4 py-2 text-center text-xs text-amber-200">
-          {authError}
-        </div>
-      )}
-      <AppShell />
+      <AppShell account={account} />
     </BrowserRouter>
   );
 }

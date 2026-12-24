@@ -200,9 +200,27 @@ export function SearchModal({
                 <MediaCard
                   key={`${item.provider}-${item.id}`}
                   item={item}
-                  onClick={() => {
+                  primaryActionLabel="Play"
+                  onPrefetch={() => {
+                    const series = item.media_type.toLowerCase() === "series";
+                    api.prefetchTitleAndStreams(item.provider, item.id, {
+                      season: item.season || (series ? 1 : 0),
+                      episode: item.episode || (series ? 1 : 0),
+                      isSeries: series,
+                    });
+                  }}
+                  onInfoClick={() => {
                     onClose();
                     navigate(`/details/${encodeURIComponent(item.provider)}/${encodeURIComponent(item.id)}`);
+                  }}
+                  onClick={() => {
+                    onClose();
+                    const qs = new URLSearchParams({ title: item.title });
+                    if (item.media_type.toLowerCase() === "series") {
+                      qs.set("season", String(item.season || 1));
+                      qs.set("episode", String(item.episode || 1));
+                    }
+                    navigate(`/watch/${encodeURIComponent(item.provider)}/${encodeURIComponent(item.id)}?${qs}`);
                   }}
                 />
               ))}

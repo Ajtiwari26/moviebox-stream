@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::Json;
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use moviebox_tui::history::WatchHistoryItem;
 
 use crate::routes::catalog::{CatalogCardDto, proxied_poster};
-use crate::state::{ApiError, AppState};
+use crate::state::{ApiError, AppState, Library};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -38,7 +38,7 @@ struct HistoryResponse {
     recent: Vec<HistoryItemDto>,
 }
 
-async fn get_history(State(state): State<Arc<AppState>>) -> Result<Json<HistoryResponse>, ApiError> {
+async fn get_history(axum::Extension(state): axum::Extension<Arc<Library>>) -> Result<Json<HistoryResponse>, ApiError> {
     let recent_items = {
         let mut guard = state
             .history
@@ -94,7 +94,7 @@ struct ProgressUpdateRequest {
 }
 
 async fn update_progress(
-    State(state): State<Arc<AppState>>,
+    axum::Extension(state): axum::Extension<Arc<Library>>,
     Json(req): Json<ProgressUpdateRequest>,
 ) -> Result<StatusCode, ApiError> {
     let completed = req.completed.unwrap_or_else(|| {
@@ -147,7 +147,7 @@ async fn update_progress(
 }
 
 async fn mark_watched(
-    State(state): State<Arc<AppState>>,
+    axum::Extension(state): axum::Extension<Arc<Library>>,
     Json(req): Json<ProgressUpdateRequest>,
 ) -> Result<StatusCode, ApiError> {
     let item = WatchHistoryItem {
@@ -178,7 +178,7 @@ async fn mark_watched(
 }
 
 async fn remove_history_item(
-    State(state): State<Arc<AppState>>,
+    axum::Extension(state): axum::Extension<Arc<Library>>,
     Path((provider, subject_id, season, episode)): Path<(String, String, usize, usize)>,
 ) -> Result<StatusCode, ApiError> {
     let mut guard = state
@@ -190,7 +190,7 @@ async fn remove_history_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn clear_history(State(state): State<Arc<AppState>>) -> Result<StatusCode, ApiError> {
+async fn clear_history(axum::Extension(state): axum::Extension<Arc<Library>>) -> Result<StatusCode, ApiError> {
     let mut guard = state
         .history
         .lock()

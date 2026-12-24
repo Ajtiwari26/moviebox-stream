@@ -23,23 +23,21 @@ function isH264Stream(s: StreamOption): boolean {
   return c.includes("h.264") || c.includes("h264") || c.includes("x264") || c.includes("avc");
 }
 
-function pickDefaultStream(streams: StreamOption[]): StreamOption | undefined {
-  if (streams.length === 0) return undefined;
+function rankStreams(streams: StreamOption[]): StreamOption[] {
   return [...streams].sort((a, b) => {
     const sampleDiff = Number(a.is_preview_sample) - Number(b.is_preview_sample);
     if (sampleDiff !== 0) return sampleDiff;
     const ha = parseQualityHeight(a.quality);
     const hb = parseQualityHeight(b.quality);
-    // Prefer <= 1080p over heavy 4K remuxes by default for fast startup & smooth seeking.
-    const aCap = ha > 0 && ha <= 1080 ? 0 : ha > 1080 ? 1 : 2;
-    const bCap = hb > 0 && hb <= 1080 ? 0 : hb > 1080 ? 1 : 2;
-    if (aCap !== bCap) return aCap - bCap;
-    // Prefer H.264 (direct/copy mode, minimal CPU) at the same resolution tier.
+    // Prefer 720p-1080p H.264 for fast cold-start Auto playback; explicit 2160p picks stay available.
+    const tier = (h: number) => h >= 720 && h <= 1080 ? 0 : h > 0 && h < 720 ? 1 : h === 0 ? 2 : 3;
+    const tierDiff = tier(ha) - tier(hb);
+    if (tierDiff) return tierDiff;
+    if (ha !== hb) return Math.abs(ha - 720) - Math.abs(hb - 720);
     const h264Diff = Number(!isH264Stream(a)) - Number(!isH264Stream(b));
     if (h264Diff !== 0) return h264Diff;
-    if (ha !== hb) return hb - ha;
     return (a.size_bytes ?? Number.MAX_SAFE_INTEGER) - (b.size_bytes ?? Number.MAX_SAFE_INTEGER);
-  })[0];
+  });
 }
 
 function sortFallbackKeys(streams: StreamOption[], target: StreamOption): string[] {
@@ -86,6 +84,7 @@ export function WatchPage() {
     [externalSubtitles, embeddedSubtitles],
   );
   const [availableStreams, setAvailableStreams] = useState<StreamOption[]>([]);
+  const [selectedHeight, setSelectedHeight] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [switchingStream, setSwitchingStream] = useState(false);
   const [switchNotice, setSwitchNotice] = useState<string | null>(null);
@@ -231,7 +230,7 @@ export function WatchPage() {
               isSeries: isSeriesBg,
             });
             if (cancelled) return;
-            setAvailableStreams(streamRes.streams);
+            setAvailableStreams(rankStreams(streamRes.streams));
             setExternalSubtitles(streamRes.subtitles);
           })
           .catch(() => undefined);
@@ -257,12 +256,12 @@ export function WatchPage() {
         isSeries: isSeriesFb,
       });
       if (cancelled) return;
-      setAvailableStreams(streamRes.streams);
+      setAvailableStreams(rankStreams(streamRes.streams));
 
       const targetStream =
-        (initReleaseKey && streamRes.streams.find((s) => s.release_key === initReleaseKey)) ??
-        (initStreamFilename && streamRes.streams.find((s) => s.filename === initStreamFilename)) ??
-        pickDefaultStream(streamRes.streams);
+        streamRes.streams.find((s) => s.release_key === initReleaseKey) ??
+        streamRes.streams.find((s) => s.filename === initStreamFilename) ??
+        rankStreams(streamRes.streams)[0];
 
       if (!targetStream) {
         throw new Error(streamRes.warning ?? "No playable streams found for this episode");
@@ -305,7 +304,8 @@ export function WatchPage() {
       setEmbeddedSubtitles(prep.embedded_subtitles);
     };
 
-    bootstrap()
+    // A cancelled StrictMode mount must never start a second FFmpeg worker.
+    Promise.resolve().then(() => cancelled ? undefined : bootstrap())
       .catch((err) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Playback preparation failed");
       })
@@ -342,6 +342,8 @@ export function WatchPage() {
       const effEpisodeNow = isSeriesNow ? (episodeParam || 1) : 0;
       const fallbackKeys = sortFallbackKeys(availableStreams, nextStream);
       const targetSecs = atSecs > 1 ? Math.floor(atSecs) : 0;
+      const targetHeight = parseQualityHeight(nextStream.quality);
+      const nextQualityMode: "adaptive" | "original" = targetHeight >= 2160 ? "original" : "adaptive";
 
       setSwitchingStream(true);
       try {
@@ -357,6 +359,7 @@ export function WatchPage() {
           season: effSeasonNow,
           episode: effEpisodeNow,
           start_secs: targetSecs,
+          quality_mode: nextQualityMode,
         });
         if (myGen !== routeGenRef.current) {
           api.stopPlayerSession(prep.session_id);
@@ -366,6 +369,11 @@ export function WatchPage() {
           api.stopPlayerSession(activeSessionIdRef.current);
         }
         activeSessionIdRef.current = prep.session_id;
+        setSelectedHeight((prev) =>
+          targetHeight >= 2160 || (prev !== null && targetHeight > 0 && prev < targetHeight)
+            ? null
+            : prev,
+        );
         setEmbeddedSubtitles(prep.embedded_subtitles);
         setResumeOverrideSecs((prep.resume_position_secs ?? prep.start_offset_secs) || targetSecs);
         setSession(prep);
@@ -391,6 +399,76 @@ export function WatchPage() {
       }
     },
     [availableStreams, episodeParam, provider, seasonParam, setSearchParams, showSwitchNotice, titleData],
+  );
+
+  const handleSelectQualityMode = useCallback(
+    async (mode: "adaptive" | "original", ceilingHeight: number | null, atSecs = 0) => {
+      const activeKey = session?.active_release_key ?? releaseKeyParam;
+      if (!activeKey) {
+        setSelectedHeight(ceilingHeight);
+        return;
+      }
+      const myGen = routeGenRef.current;
+      const td = titleData;
+      const isSeriesNow = td
+        ? Boolean(td.details.media_type.toLowerCase() === "series" || td.details.seasons.length > 0)
+        : seasonParam > 0 || episodeParam > 0;
+      const effSeasonNow = isSeriesNow ? (seasonParam || td?.details.seasons[0]?.number || 1) : 0;
+      const effEpisodeNow = isSeriesNow ? (episodeParam || 1) : 0;
+      const targetSecs = atSecs > 1 ? Math.floor(atSecs) : 0;
+      const activeStream = availableStreams.find((s) => s.release_key === activeKey);
+      const fallbackKeys = activeStream ? sortFallbackKeys(availableStreams, activeStream) : undefined;
+
+      setSwitchingStream(true);
+      try {
+        const prep = await api.preparePlay({
+          release_key: activeKey,
+          fallback_release_keys: fallbackKeys,
+          provider,
+          subject_id: td?.details.id.value ?? id,
+          title: td?.details.title ?? (initialTitleParam || undefined),
+          cover_url: td?.details.poster_url,
+          is_series: isSeriesNow,
+          release_year: td?.details.year,
+          season: effSeasonNow,
+          episode: effEpisodeNow,
+          start_secs: targetSecs,
+          quality_mode: mode,
+        });
+        if (myGen !== routeGenRef.current) {
+          api.stopPlayerSession(prep.session_id);
+          return;
+        }
+        if (activeSessionIdRef.current && activeSessionIdRef.current !== prep.session_id) {
+          api.stopPlayerSession(activeSessionIdRef.current);
+        }
+        activeSessionIdRef.current = prep.session_id;
+        setSelectedHeight(ceilingHeight);
+        setEmbeddedSubtitles(prep.embedded_subtitles);
+        setResumeOverrideSecs((prep.resume_position_secs ?? prep.start_offset_secs) || targetSecs);
+        setSession(prep);
+      } catch (err) {
+        if (myGen !== routeGenRef.current) return;
+        const msg = err instanceof Error ? err.message : "Failed to switch quality mode";
+        showSwitchNotice(`Could not switch quality (${msg}) — keeping current stream`);
+      } finally {
+        if (myGen === routeGenRef.current) {
+          setSwitchingStream(false);
+        }
+      }
+    },
+    [
+      availableStreams,
+      episodeParam,
+      id,
+      initialTitleParam,
+      provider,
+      releaseKeyParam,
+      seasonParam,
+      session?.active_release_key,
+      showSwitchNotice,
+      titleData,
+    ],
   );
 
   const details = titleData?.details ?? null;
@@ -421,7 +499,7 @@ export function WatchPage() {
       <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-black text-white">
         <Loader2 className="h-10 w-10 animate-spin text-[#E50914]" />
         <p className="font-mono-tech text-sm text-[#A1A1AA]">
-          Resolving CDN mirror &amp; initializing stream...
+          {initialTitleParam || "Starting playback…"}
         </p>
       </div>
     );
@@ -458,6 +536,8 @@ export function WatchPage() {
         </div>
       )}
       <NetflixPlayer
+        selectedHeight={selectedHeight}
+        setSelectedHeight={setSelectedHeight}
         title={displayTitle}
         subtitleLabel={subLabel}
         provider={provider}
@@ -477,6 +557,7 @@ export function WatchPage() {
         activeReleaseKey={session.active_release_key ?? releaseKeyParam}
         switchingStream={switchingStream}
         onSelectStream={handleSelectStream}
+        onSelectQualityMode={handleSelectQualityMode}
         dubOptions={details?.dubs ?? []}
         activeDubSubjectId={id}
         onSelectDubSubject={(newSubjectId, atSecs) => {

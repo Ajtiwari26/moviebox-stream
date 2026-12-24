@@ -30,6 +30,11 @@ export function HeroBanner({ item }: HeroBannerProps) {
     );
   }
 
+  const params = new URLSearchParams({ title: item.title });
+  if (item.media_type.toLowerCase() === "series") {
+    params.set("season", String(item.season || 1));
+    params.set("episode", String(item.episode || 1));
+  }
   return (
     <section className="relative min-h-[380px] overflow-hidden rounded-3xl border border-[#1F1F23] bg-[#131317] md:min-h-[460px]">
       {item.poster_url && (
@@ -71,7 +76,7 @@ export function HeroBanner({ item }: HeroBannerProps) {
           <button
             type="button"
             onClick={() =>
-              navigate(`/watch/${encodeURIComponent(item.provider)}/${encodeURIComponent(item.id)}`)
+              navigate(`/watch/${encodeURIComponent(item.provider)}/${encodeURIComponent(item.id)}?${params}`)
             }
             className="inline-flex items-center gap-2 rounded-xl bg-[#E50914] px-6 py-3 text-sm font-bold text-white shadow-lg shadow-[#E50914]/35 transition-transform hover:scale-[1.02] hover:bg-[#f4121e]"
           >
@@ -87,7 +92,7 @@ export function HeroBanner({ item }: HeroBannerProps) {
             className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/10 px-5 py-3 text-sm font-semibold text-white backdrop-blur-md transition-colors hover:bg-white/20"
           >
             <Info className="h-4 w-4" />
-            Episodes &amp; Streams
+            More info
           </button>
         </div>
       </div>

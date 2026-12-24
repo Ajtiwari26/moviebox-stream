@@ -38,3 +38,50 @@
 input[type="range"].crimson-slider {
   accent-color: #e50914;
 }
+
+/* Size the picture to the visible viewport. Only controls need notch padding. */
+.stream-player {
+  height: 100vh;
+  height: 100dvh;
+  width: 100%;
+  --left: max(12px, env(safe-area-inset-left));
+  --right: max(12px, env(safe-area-inset-right));
+  --bottom: max(10px, env(safe-area-inset-bottom));
+}
+body:has(.stream-player) { overflow: hidden; overscroll-behavior: none; }
+.stream-player:fullscreen { height: 100%; }
+.stream-top, .stream-bottom { padding-inline: var(--left) var(--right); }
+.stream-top { padding-top: max(10px, env(safe-area-inset-top)); }
+.stream-bottom { padding-bottom: var(--bottom); }
+.stream-quality {
+  right: var(--right);
+  bottom: calc(100% - 1.5rem);
+  max-height: calc(100dvh - 10rem - var(--bottom) - env(safe-area-inset-top));
+}
+.stream-next {
+  right: var(--right);
+  bottom: calc(5rem + var(--bottom));
+  width: min(340px, calc(100% - var(--left) - var(--right)));
+  max-height: calc(100dvh - 6rem - var(--bottom) - env(safe-area-inset-top));
+}
+.stream-audio {
+  right: var(--right);
+  bottom: calc(4rem + var(--bottom));
+  width: min(700px, calc(100% - var(--left) - var(--right)));
+}
+@media (max-width: 1023px) {
+  .stream-actions > div { gap: 4px; }
+  .stream-actions > div > button, .stream-actions > div > div > button { padding-inline: 8px; min-height: 38px; min-width: 38px; justify-content: center; }
+  .stream-actions .stream-time { font-size: 11px; }
+}
+@media (max-width: 680px) {
+  .stream-actions > div { width: 100%; justify-content: space-between; }
+  .stream-actions .stream-time { margin-left: auto; }
+  .stream-next { bottom: calc(8rem + var(--bottom)); max-height: calc(100dvh - 9rem - var(--bottom)); }
+  .stream-quality { bottom: calc(100% + 0.5rem); }
+  .stream-bottom { padding-top: 12px; }
+}
+@media (max-width: 359px) {
+  .stream-actions > div > button, .stream-actions > div > div > button { padding-inline: 5px; min-width: 32px; }
+  .stream-actions .stream-time { font-size: 10px; }
+}

@@ -108,7 +108,10 @@ struct ChannelsResponse {
     warnings: Vec<String>,
 }
 
-async fn list_channels(State(state): State<Arc<AppState>>) -> Json<ChannelsResponse> {
+async fn list_channels(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(library): axum::Extension<Arc<crate::state::Library>>,
+) -> Json<ChannelsResponse> {
     let playlists = state.load_tv_playlists();
     let parser = M3UParser::new();
     let mut all_channels = Vec::new();
@@ -150,7 +153,7 @@ async fn list_channels(State(state): State<Arc<AppState>>) -> Json<ChannelsRespo
                         logo: proxied_poster((!ch.logo.is_empty()).then_some(ch.logo.as_str())),
                         group,
                         tv_relay_key,
-                        playlist: pl.clone(),
+                        playlist: if library.viewer { String::new() } else { pl.clone() },
                     });
                 }
             }
@@ -169,10 +172,10 @@ async fn list_channels(State(state): State<Arc<AppState>>) -> Json<ChannelsRespo
     groups.sort();
 
     Json(ChannelsResponse {
-        playlists,
+        playlists: if library.viewer { Vec::new() } else { playlists },
         groups,
         channels: all_channels,
-        warnings,
+        warnings: if library.viewer { Vec::new() } else { warnings },
     })
 }
 

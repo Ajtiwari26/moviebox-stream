@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import type { TvChannelsResponse } from "../types/api";
 
-export function LiveTvPage() {
+export function LiveTvPage({ viewer }: { viewer: boolean }) {
   const navigate = useNavigate();
   const [data, setData] = useState<TvChannelsResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -85,7 +85,7 @@ export function LiveTvPage() {
           </div>
         </div>
 
-        <form onSubmit={handleAdd} className="flex w-full max-w-xl gap-2">
+        {!viewer && <form onSubmit={handleAdd} className="flex w-full max-w-xl gap-2">
           <input
             value={newUrl}
             onChange={(e) => setNewUrl(e.target.value)}
@@ -100,7 +100,7 @@ export function LiveTvPage() {
             {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
             Add Playlist
           </button>
-        </form>
+        </form>}
       </div>
 
       {error && (

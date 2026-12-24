@@ -34,6 +34,9 @@ export function apiUrl(pathOrUrl: string): string {
 export interface AuthStatusResponse {
   auth_required: boolean;
   authenticated: boolean;
+  token_enabled?: boolean;
+  firebase_project_id?: string | null;
+  viewer?: string | null;
 }
 
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -46,6 +49,7 @@ async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   if (resp.status === 401 && url !== "/api/auth/login" && url !== "/api/auth/status") {
+    prefetchCache.clear();
     window.dispatchEvent(new Event("moviebox:unauthorized"));
   }
   if (!resp.ok) {
@@ -107,6 +111,12 @@ function runPrefetch<T>(key: string, loader: () => Promise<T>): Promise<T> {
 export const api = {
   getAuthStatus: () => reqJson<AuthStatusResponse>("/api/auth/status"),
 
+  firebaseLogin: (token: string) =>
+    reqJson<{ ok: boolean }>("/api/auth/firebase", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+
   login: (token: string) =>
     reqJson<{ ok: boolean; auth_required: boolean; authenticated: boolean }>("/api/auth/login", {
       method: "POST",
@@ -132,10 +142,15 @@ export const api = {
   suggest: (q: string, init?: Pick<RequestInit, "signal">) =>
     reqJson<string[]>(`/api/suggest?q=${encodeURIComponent(q)}`, init),
 
-  getTitle: (provider: string, id: string) =>
-    reqJson<TitleDetailsResponse>(
-      `/api/title/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
-    ),
+  getTitle: (provider: string, id: string) => {
+    const key = `title:${provider}:${id}`;
+    const warmed = prefetchCache.get(key);
+    prefetchCache.delete(key);
+    if (warmed && Date.now() - warmed.ts < PREFETCH_TTL_MS) {
+      return warmed.promise as Promise<TitleDetailsResponse>;
+    }
+    return reqJson<TitleDetailsResponse>(`/api/title/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`);
+  },
 
   getStreams: (
     provider: string,
@@ -161,7 +176,9 @@ export const api = {
     opts?: { season?: number; episode?: number; isSeries?: boolean },
   ): void => {
     const titleKey = `title:${provider}:${id}`;
-    void runPrefetch(titleKey, () => api.getTitle(provider, id)).catch(() => undefined);
+    void runPrefetch(titleKey, () => reqJson<TitleDetailsResponse>(
+      `/api/title/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`,
+    )).catch(() => undefined);
     if (opts?.season !== undefined && opts?.episode !== undefined) {
       const isSeries = Boolean(opts.isSeries);
       const streamKey = `streams:${provider}:${id}:${opts.season}:${opts.episode}:${isSeries}`;

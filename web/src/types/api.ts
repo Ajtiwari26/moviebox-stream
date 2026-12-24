@@ -140,6 +140,7 @@ export interface PreparePlayRequest {
   episode?: number;
   duration_hint_secs?: number;
   start_secs?: number;
+  quality_mode?: "adaptive" | "original";
 }
 
 export interface PreparePlayResponse {
@@ -152,6 +153,9 @@ export interface PreparePlayResponse {
   resume_position_secs?: number | null;
   generation?: number | null;
   processing_mode?: "copy" | "transcode" | "direct" | string | null;
+  source_height?: number | null;
+  hls_heights?: number[];
+  quality_mode?: "adaptive" | "original" | string | null;
   audio_tracks: AudioTrackInfo[];
   embedded_subtitles: SubtitleOption[];
   thumb_job_id: string | null;

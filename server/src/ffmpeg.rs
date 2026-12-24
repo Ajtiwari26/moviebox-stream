@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
 
@@ -64,6 +64,10 @@ pub struct ProbeInfo {
     pub duration_secs: Option<f64>,
     pub format_name: String,
     pub video_codec: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
     pub audio_tracks: Vec<ProbeAudioTrack>,
     pub subtitle_tracks: Vec<ProbeSubtitleTrack>,
 }
@@ -112,23 +116,13 @@ struct FfprobeStream {
     #[serde(default)]
     codec_name: String,
     #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
     channels: Option<u32>,
     #[serde(default)]
     tags: Option<std::collections::HashMap<String, String>>,
-}
-
-#[derive(Deserialize)]
-struct SegmentProbeJson {
-    #[serde(default)]
-    format: Option<SegmentProbeTime>,
-    #[serde(default)]
-    streams: Vec<SegmentProbeTime>,
-}
-
-#[derive(Deserialize)]
-struct SegmentProbeTime {
-    #[serde(default)]
-    start_time: Option<String>,
 }
 
 pub fn hls_gen_dir(work_dir: &Path, generation: u64) -> PathBuf {
@@ -475,6 +469,8 @@ async fn probe_media_with_limits(
         .filter(|d| d.is_finite() && *d > 0.0);
 
     let mut video_codec = String::new();
+    let mut video_width = None;
+    let mut video_height = None;
     let mut audio_tracks = Vec::new();
     let mut subtitle_tracks = Vec::new();
     let mut raw_sub_index = 0usize;
@@ -495,6 +491,8 @@ async fn probe_media_with_limits(
         match stream.codec_type.as_str() {
             "video" if video_codec.is_empty() => {
                 video_codec = stream.codec_name.to_ascii_lowercase();
+                video_width = stream.width.filter(|&w| w > 0);
+                video_height = stream.height.filter(|&h| h > 0);
             }
             "audio" => {
                 let audio_index = audio_tracks.len();
@@ -539,94 +537,23 @@ async fn probe_media_with_limits(
         duration_secs,
         format_name,
         video_codec,
+        width: video_width,
+        height: video_height,
         audio_tracks,
         subtitle_tracks,
     })
 }
 
 pub async fn probe_media(url_or_path: &str, headers: &[(String, String)]) -> Option<ProbeInfo> {
-    probe_media_with_limits(url_or_path, headers, "5000000", "5000000", 20).await
-}
-
-/// Probes the first generated video fMP4 segment's `start_time` after a copy-mode seek.
-/// Falls back to `requested_start` whenever PTS cannot be read or FFmpeg normalized segment
-/// timestamps back to 0.
-async fn probe_effective_start_secs(gen_dir: &Path, requested_start: f64) -> f64 {
-    let Ok(master) = tokio::fs::read_to_string(gen_dir.join("master.m3u8")).await else {
-        return requested_start;
-    };
-    let Some(video_pl) = parse_video_playlist_uri(&master) else {
-        return requested_start;
-    };
-    let Ok(playlist) = tokio::fs::read_to_string(gen_dir.join(video_pl)).await else {
-        return requested_start;
-    };
-    let (Some(init_name), Some(seg_name)) = parse_playlist_init_and_first_seg(&playlist) else {
-        return requested_start;
-    };
-    let (Ok(init_bytes), Ok(seg_bytes)) = (
-        tokio::fs::read(gen_dir.join(init_name)).await,
-        tokio::fs::read(gen_dir.join(seg_name)).await,
-    ) else {
-        return requested_start;
-    };
-
-    let mut cmd = Command::new("ffprobe");
-    cmd.kill_on_drop(true);
-    cmd.args([
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_entries",
-        "stream=start_time:format=start_time",
-        "-f",
-        "mp4",
-        "-i",
-        "pipe:0",
-    ]);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let Ok(mut child) = cmd.spawn() else {
-        return requested_start;
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.start_kill();
-        return requested_start;
-    };
-    let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(&init_bytes).await;
-        let _ = stdin.write_all(&seg_bytes).await;
-        let _ = stdin.shutdown().await;
-    });
-
-    let out = match tokio::time::timeout(Duration::from_secs(2), child.wait_with_output()).await {
-        Ok(Ok(o)) if o.status.success() => o,
-        _ => {
-            writer.abort();
-            return requested_start;
-        }
-    };
-    let _ = writer.await;
-
-    let Ok(parsed) = serde_json::from_slice::<SegmentProbeJson>(&out.stdout) else {
-        return requested_start;
-    };
-    let pts = parsed
-        .streams
-        .iter()
-        .find_map(|s| s.start_time.as_deref()?.parse::<f64>().ok())
-        .or_else(|| parsed.format?.start_time?.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0);
-
-    match pts {
-        Some(actual) if actual >= requested_start - 30.0 && actual <= requested_start + 10.0 => {
-            actual
-        }
-        _ => requested_start,
+    if (url_or_path.starts_with("https://") || url_or_path.starts_with("http://"))
+        && let Some(info) = probe_media_with_limits(url_or_path, headers, "524288", "750000", 6).await
+        && !info.video_codec.is_empty()
+        && info.duration_secs.is_some()
+        && !info.audio_tracks.is_empty()
+    {
+        return Some(info);
     }
+    probe_media_with_limits(url_or_path, headers, "2500000", "2500000", 12).await
 }
 
 pub fn is_transcode_container(url_or_filename: &str) -> bool {
@@ -694,14 +621,173 @@ fn should_retry_video_only(err: &ApiError) -> bool {
         || lower.contains("var_stream_map")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HlsRung {
+    name: &'static str,
+    max_w: u32,
+    max_h: u32,
+    height_label: u32,
+    bitrate_k: u32,
+    maxrate_k: u32,
+    bufsize_k: u32,
+}
+
+const RUNG_360: HlsRung = HlsRung {
+    name: "v360",
+    max_w: 640,
+    max_h: 360,
+    height_label: 360,
+    bitrate_k: 600,
+    maxrate_k: 800,
+    bufsize_k: 1200,
+};
+const RUNG_480: HlsRung = HlsRung {
+    name: "v480",
+    max_w: 854,
+    max_h: 480,
+    height_label: 480,
+    bitrate_k: 1000,
+    maxrate_k: 1300,
+    bufsize_k: 2000,
+};
+const RUNG_720: HlsRung = HlsRung {
+    name: "v720",
+    max_w: 1280,
+    max_h: 720,
+    height_label: 720,
+    bitrate_k: 2000,
+    maxrate_k: 2600,
+    bufsize_k: 4000,
+};
+const RUNG_1080: HlsRung = HlsRung {
+    name: "v1080",
+    max_w: 1920,
+    max_h: 1080,
+    height_label: 1080,
+    bitrate_k: 4000,
+    maxrate_k: 5200,
+    bufsize_k: 8000,
+};
+const RUNG_2160: HlsRung = HlsRung {
+    name: "v2160",
+    max_w: 3840,
+    max_h: 2160,
+    height_label: 2160,
+    bitrate_k: 10000,
+    maxrate_k: 13000,
+    bufsize_k: 20000,
+};
+
+fn bucket_height_tier(width: Option<u32>, height: Option<u32>) -> Option<u32> {
+    let w = width.unwrap_or(0);
+    let h = height.unwrap_or(0);
+    if w == 0 && h == 0 {
+        return None;
+    }
+    if w >= 3200 || h >= 1800 {
+        Some(2160)
+    } else if w >= 1600 || h >= 900 {
+        Some(1080)
+    } else if w >= 1000 || h >= 600 {
+        Some(720)
+    } else if w >= 760 || h >= 420 {
+        Some(480)
+    } else {
+        Some(360)
+    }
+}
+
+pub fn effective_source_tier_opt(probe: Option<&ProbeInfo>, hint_height: Option<u64>) -> Option<u32> {
+    if let Some(p) = probe
+        && let Some(tier) = bucket_height_tier(p.width, p.height)
+    {
+        return Some(tier);
+    }
+    hint_height
+        .and_then(|h| u32::try_from(h).ok())
+        .filter(|&h| h > 0)
+        .and_then(|h| bucket_height_tier(None, Some(h)))
+}
+
+pub fn effective_source_tier(probe: Option<&ProbeInfo>, hint_height: Option<u64>) -> u32 {
+    effective_source_tier_opt(probe, hint_height).unwrap_or(1080)
+}
+
+fn max_auto_hls_height() -> u32 {
+    std::env::var("MOVIEBOX_HLS_MAX_AUTO_HEIGHT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(360, 2160))
+        .unwrap_or(1080)
+}
+
+fn build_vod_ladder(source_tier: u32, quality_mode: &str, max_auto_height: u32) -> Vec<HlsRung> {
+    if quality_mode.eq_ignore_ascii_case("original") {
+        let single = match source_tier {
+            2160.. => RUNG_2160,
+            1080.. => RUNG_1080,
+            720.. => RUNG_720,
+            480.. => RUNG_480,
+            _ => RUNG_360,
+        };
+        return vec![single];
+    }
+
+    let mut rungs = vec![RUNG_360];
+    if source_tier >= 720 && max_auto_height >= 720 {
+        rungs.push(RUNG_720);
+    } else if source_tier >= 480 && max_auto_height >= 480 {
+        rungs.push(RUNG_480);
+    }
+    if source_tier >= 1080 && max_auto_height >= 1080 {
+        rungs.push(RUNG_1080);
+    }
+    if source_tier >= 2160 && max_auto_height >= 2160 {
+        rungs.push(RUNG_2160);
+    }
+    rungs
+}
+
+fn ladder_from_heights(heights: &[u32]) -> Vec<HlsRung> {
+    let mut rungs: Vec<HlsRung> = heights
+        .iter()
+        .copied()
+        .map(|h| match h {
+            2160.. => RUNG_2160,
+            1080.. => RUNG_1080,
+            720.. => RUNG_720,
+            480.. => RUNG_480,
+            _ => RUNG_360,
+        })
+        .collect();
+    if rungs.is_empty() {
+        rungs.push(RUNG_360);
+        rungs.push(RUNG_720);
+    }
+    rungs
+}
+
+fn scale_expr(rung: HlsRung) -> String {
+    format!(
+        "scale='trunc(iw*min(1\\,min({w}/iw\\,{h}/ih))/2)*2':'trunc(ih*min(1\\,min({w}/iw\\,{h}/ih))/2)*2'",
+        w = rung.max_w,
+        h = rung.max_h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn create_or_restart_session(
     state: &AppState,
+    owner: &Path,
     session_id: String,
     source_url: String,
     headers: Vec<(String, String)>,
-    mut probe: Option<ProbeInfo>,
+    probe: Option<ProbeInfo>,
+    hint_height: Option<u64>,
+    quality_mode: &str,
     start_secs: f64,
     is_live_tv: bool,
+    init_timeout: Duration,
 ) -> Result<Arc<TranscodeSession>, ApiError> {
     if !is_safe_filename(&session_id) {
         return Err(ApiError::bad_request("Invalid transcode session id"));
@@ -732,10 +818,6 @@ pub async fn create_or_restart_session(
         kill_session_and_wait(&old).await;
     }
 
-    if probe.is_none() && !is_live_tv {
-        probe = probe_media_with_limits(&source_url, &headers, "10000000", "10000000", 25).await;
-    }
-
     let work_dir = state.paths.cache_dir.join("hls_sessions").join(&session_id);
     if work_dir.exists() {
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
@@ -750,7 +832,26 @@ pub async fn create_or_restart_session(
         .as_ref()
         .map(|p| p.video_codec.clone())
         .unwrap_or_else(|| "h264".to_string());
-    let can_copy_video = video_codec == "h264";
+    let source_height = effective_source_tier(probe.as_ref(), hint_height);
+    let normalized_mode: &'static str = if quality_mode.eq_ignore_ascii_case("original") {
+        "original"
+    } else {
+        "adaptive"
+    };
+    let rungs = if is_live_tv {
+        Vec::new()
+    } else {
+        build_vod_ladder(source_height, normalized_mode, max_auto_hls_height())
+    };
+    let output_heights: Vec<u32> = if is_live_tv {
+        vec![source_height]
+    } else {
+        rungs.iter().map(|r| r.height_label).collect()
+    };
+    // Allow zero-copy H.264 on live TV and explicit original-quality single-rendition VOD.
+    // Adaptive VOD keeps aligned transcoded rungs so ABR switches are seamless and fast-start.
+    let can_copy_video =
+        (is_live_tv || normalized_mode == "original") && video_codec == "h264";
     let processing_mode: &'static str = if can_copy_video { "copy" } else { "transcode" };
     let duration_secs = probe.as_ref().and_then(|p| p.duration_secs);
 
@@ -794,7 +895,13 @@ pub async fn create_or_restart_session(
             .unwrap_or_default()
     };
 
-    let requested_start = if is_live_tv { 0.0 } else { start_secs.max(0.0) };
+    // Omit -ss on near-zero starts (< 1.5s): passing -ss 0.0/1.0 forces extra
+    // remote HTTP Range/Cues seek round-trips (~8-9s slower on remote MKVs).
+    let requested_start = if is_live_tv || start_secs < 1.5 {
+        0.0
+    } else {
+        start_secs
+    };
     let mut fallback_audio = probe.is_none() && audio_tracks.is_empty();
     crate::thumbs::mark_playback_priority(&source_url, 25);
 
@@ -803,6 +910,7 @@ pub async fn create_or_restart_session(
         &headers,
         &gen_dir,
         can_copy_video,
+        &rungs,
         &audio_tracks,
         &subtitle_tracks,
         requested_start,
@@ -817,7 +925,7 @@ pub async fn create_or_restart_session(
         &gen_dir,
         &mut child,
         &stderr_tail,
-        Duration::from_secs(45),
+        init_timeout,
         expect_audio,
         None,
         None,
@@ -849,6 +957,7 @@ pub async fn create_or_restart_session(
                 &headers,
                 &gen_dir,
                 can_copy_video,
+                &rungs,
                 &audio_tracks,
                 &subtitle_tracks,
                 requested_start,
@@ -861,7 +970,7 @@ pub async fn create_or_restart_session(
                 &gen_dir,
                 &mut retry_child,
                 &retry_stderr,
-                Duration::from_secs(45),
+                init_timeout,
                 false,
                 None,
                 None,
@@ -881,13 +990,8 @@ pub async fn create_or_restart_session(
         }
     };
 
-    let effective_start = if can_copy_video && requested_start > 0.5 && !is_live_tv {
-        probe_effective_start_secs(&gen_dir, requested_start).await
-    } else {
-        requested_start
-    };
-
     let session = Arc::new(TranscodeSession {
+        owner: owner.to_path_buf(),
         id: session_id.clone(),
         source_url,
         headers,
@@ -895,9 +999,12 @@ pub async fn create_or_restart_session(
         duration_secs,
         video_codec,
         can_copy_video,
+        source_height,
+        output_heights,
+        quality_mode: normalized_mode,
         audio_tracks,
         subtitle_tracks,
-        start_offset_secs: Mutex::new(effective_start),
+        start_offset_secs: Mutex::new(requested_start),
         last_access: Mutex::new(Instant::now()),
         child: Mutex::new(Some(child)),
         seek_lock: tokio::sync::Mutex::new(()),
@@ -966,6 +1073,10 @@ async fn wait_for_hls_ready(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                // A short asset can finish between the readiness check and try_wait.
+                if status.success() && has_ready_hls_files(gen_dir, expect_audio).await {
+                    return Ok(());
+                }
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 let detail = stderr_tail
                     .lock()
@@ -1039,9 +1150,10 @@ pub async fn seek_session(
     let start = seconds.max(0.0);
 
     // Authoritative local coverage check before killing FFmpeg (eliminates wasted status RTT & restarts).
-    let (cur_gen, cur_start, cur_until, _cur_fin, cur_exited) =
+    let (cur_gen, cur_start, cur_until, finished, cur_exited) =
         session_generated_until_secs(&existing).await;
-    if !cur_exited && start >= cur_start && start <= (cur_until - 1.5).max(cur_start) {
+    let playable_end = if finished { cur_until } else { (cur_until - 1.5).max(cur_start) };
+    if (finished || !cur_exited) && cur_until > cur_start && start >= cur_start && start <= playable_end {
         existing.touch();
         return Ok(SeekOutcome {
             session: Arc::clone(&existing),
@@ -1091,11 +1203,17 @@ pub async fn seek_session(
     let deadline_start = Instant::now();
     let total_budget = Duration::from_secs(45);
 
+    let seek_rungs = if existing.is_live_tv {
+        Vec::new()
+    } else {
+        ladder_from_heights(&existing.output_heights)
+    };
     let (mut new_child, stderr_tail) = match spawn_hls_ffmpeg(
         &existing.source_url,
         &existing.headers,
         &next_dir,
         existing.can_copy_video,
+        &seek_rungs,
         &existing.audio_tracks,
         &existing.subtitle_tracks,
         start,
@@ -1142,6 +1260,7 @@ pub async fn seek_session(
                 &existing.headers,
                 &next_dir,
                 existing.can_copy_video,
+                &seek_rungs,
                 &existing.audio_tracks,
                 &existing.subtitle_tracks,
                 start,
@@ -1175,14 +1294,8 @@ pub async fn seek_session(
         }
     };
 
-    let effective_start = if existing.can_copy_video && start > 0.5 {
-        probe_effective_start_secs(&next_dir, start).await
-    } else {
-        start
-    };
-
     if let Ok(mut off) = existing.start_offset_secs.lock() {
-        *off = effective_start;
+        *off = start;
     }
     if let Ok(mut ch) = existing.child.lock() {
         *ch = Some(new_child);
@@ -1201,8 +1314,8 @@ pub async fn seek_session(
     Ok(SeekOutcome {
         session: existing,
         generation: next_gen,
-        effective_start_secs: effective_start,
-        generated_until_secs: effective_start + 1.0,
+        effective_start_secs: start,
+        generated_until_secs: start + 1.0,
         target_relative_secs: 0.0,
         action: "restart",
     })
@@ -1217,6 +1330,9 @@ async fn kill_session_and_wait(session: &TranscodeSession) {
 }
 
 pub fn kill_session(session: &TranscodeSession) {
+    if let Ok(mut epochs) = LATEST_SEEK_EPOCH.lock() {
+        epochs.remove(&session.id);
+    }
     if let Ok(mut lock) = session.child.lock()
         && let Some(mut child) = lock.take()
     {
@@ -1233,6 +1349,7 @@ async fn spawn_hls_ffmpeg(
     headers: &[(String, String)],
     gen_dir: &Path,
     can_copy_video: bool,
+    rungs: &[HlsRung],
     audio_tracks: &[TranscodeAudioTrack],
     subtitle_tracks: &[TranscodeSubtitleTrack],
     start_secs: f64,
@@ -1258,26 +1375,56 @@ async fn spawn_hls_ffmpeg(
         ]);
     }
 
-    if !is_live_tv && start_secs > 0.5 {
+    if !is_live_tv && start_secs > 0.0 {
         cmd.arg("-ss").arg(format!("{start_secs:.3}"));
     }
 
+    if matches!(profile, InputProfile::Initial) && !is_live_tv && !can_copy_video
+        && (source_url.starts_with("http://") || source_url.starts_with("https://"))
+    {
+        cmd.args([
+            "-probesize",
+            "524288",
+            "-analyzeduration",
+            "500000",
+            "-fpsprobesize",
+            "4",
+        ]);
+    }
     apply_input_headers(&mut cmd, source_url, headers);
     apply_streaming_resilience(&mut cmd, source_url, use_max_retries);
     cmd.arg("-i").arg(source_url);
 
-    let low_latency_transcode = !can_copy_video && !is_live_tv;
-    if low_latency_transcode {
-        // Dual-rendition ABR ladder (360p fast-start/seek + 720p HD) from one HTTP input:
-        // uses ~7x fewer pixels than encoding 4K and lets Shaka start on 360p and ramp to 720p.
-        cmd.args([
-            "-filter_complex",
-            "[0:v:0]split=2[v0][v1];[v0]scale=-2:'min(360,ih)'[v0o];[v1]scale=-2:'min(720,ih)'[v1o]",
-            "-map",
-            "[v0o]",
-            "-map",
-            "[v1o]",
-        ]);
+    let vod_transcode = !can_copy_video && !is_live_tv;
+    let active_rungs: Vec<HlsRung> = if vod_transcode {
+        if rungs.is_empty() {
+            vec![RUNG_360, RUNG_720]
+        } else {
+            rungs.to_vec()
+        }
+    } else {
+        Vec::new()
+    };
+    let multi_rendition = active_rungs.len() > 1;
+    let low_latency_transcode = vod_transcode && multi_rendition;
+
+    if vod_transcode {
+        if active_rungs.len() == 1 {
+            let filter = format!("[0:v:0]{}[v0o]", scale_expr(active_rungs[0]));
+            cmd.args(["-filter_complex", &filter, "-map", "[v0o]"]);
+        } else {
+            let split_labels: String = (0..active_rungs.len())
+                .map(|i| format!("[v{i}]"))
+                .collect();
+            let mut chains = vec![format!("[0:v:0]split={}{split_labels}", active_rungs.len())];
+            for (i, rung) in active_rungs.iter().enumerate() {
+                chains.push(format!("[v{i}]{}[v{i}o]", scale_expr(*rung)));
+            }
+            cmd.args(["-filter_complex", &chains.join(";")]);
+            for i in 0..active_rungs.len() {
+                cmd.arg("-map").arg(format!("[v{i}o]"));
+            }
+        }
     } else {
         cmd.args(["-map", "0:v:0"]);
     }
@@ -1291,7 +1438,7 @@ async fn spawn_hls_ffmpeg(
 
     if can_copy_video {
         cmd.args(["-c:v", "copy"]);
-    } else if low_latency_transcode {
+    } else if vod_transcode {
         if cfg!(target_os = "macos") {
             cmd.args([
                 "-c:v",
@@ -1308,25 +1455,24 @@ async fn spawn_hls_ffmpeg(
                 "60",
                 "-force_key_frames",
                 "expr:gte(t,n_forced*1)",
-                "-b:v:0",
-                "600k",
-                "-maxrate:v:0",
-                "800k",
-                "-bufsize:v:0",
-                "1200k",
-                "-b:v:1",
-                "2200k",
-                "-maxrate:v:1",
-                "2800k",
-                "-bufsize:v:1",
-                "4400k",
             ]);
         } else {
+            let preset = std::env::var("MOVIEBOX_HLS_PRESET")
+                .ok()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| {
+                    if active_rungs.len() >= 3 {
+                        "superfast".to_string()
+                    } else {
+                        "veryfast".to_string()
+                    }
+                });
             cmd.args([
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                &preset,
                 "-tune",
                 "zerolatency",
                 "-pix_fmt",
@@ -1341,19 +1487,15 @@ async fn spawn_hls_ffmpeg(
                 "1",
                 "-force_key_frames",
                 "expr:gte(t,n_forced*1)",
-                "-b:v:0",
-                "600k",
-                "-maxrate:v:0",
-                "800k",
-                "-bufsize:v:0",
-                "1200k",
-                "-b:v:1",
-                "2200k",
-                "-maxrate:v:1",
-                "2800k",
-                "-bufsize:v:1",
-                "4400k",
             ]);
+        }
+        for (i, rung) in active_rungs.iter().enumerate() {
+            cmd.arg(format!("-b:v:{i}"))
+                .arg(format!("{}k", rung.bitrate_k))
+                .arg(format!("-maxrate:v:{i}"))
+                .arg(format!("{}k", rung.maxrate_k))
+                .arg(format!("-bufsize:v:{i}"))
+                .arg(format!("{}k", rung.bufsize_k));
         }
     } else if cfg!(target_os = "macos") {
         cmd.args([
@@ -1399,7 +1541,20 @@ async fn spawn_hls_ffmpeg(
         ]);
     }
 
-    if !audio_tracks.is_empty() {
+    if vod_transcode && (!audio_tracks.is_empty() || fallback_audio) {
+        // Decode all VOD audio onto the same clock, including AAC after an
+        // accurate input seek. Pad/trim timestamp gaps and correct slow drift.
+        cmd.args([
+            "-c:a", "aac", "-b:a", "128k", "-ac:a", "2", "-ar:a", "48000",
+            "-filter:a", "aresample=async=1000:first_pts=0",
+        ]);
+    } else if !is_live_tv && can_copy_video && (!audio_tracks.is_empty() || fallback_audio) {
+        // Keep video copy keyframes intact without shifting audio via first_pts=0.
+        cmd.args([
+            "-c:a", "aac", "-b:a", "128k", "-ac:a", "2", "-ar:a", "48000",
+            "-filter:a", "aresample=async=1000",
+        ]);
+    } else if !audio_tracks.is_empty() {
         for (i, track) in audio_tracks.iter().enumerate() {
             if track.codec == "aac" && track.channels <= 2 {
                 cmd.arg(format!("-c:a:{i}")).arg("copy");
@@ -1416,6 +1571,26 @@ async fn spawn_hls_ffmpeg(
         cmd.args(["-c:a:0", "aac", "-b:a:0", "192k", "-ac:a:0", "2"]);
     }
 
+    let video_map_entries = |with_audio: bool| -> String {
+        if vod_transcode {
+            active_rungs
+                .iter()
+                .enumerate()
+                .map(|(i, rung)| {
+                    if with_audio {
+                        format!("v:{i},agroup:aud,name:{}", rung.name)
+                    } else {
+                        format!("v:{i},name:{}", rung.name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else if with_audio {
+            "v:0,agroup:aud".to_string()
+        } else {
+            "v:0".to_string()
+        }
+    };
     let var_map = if !audio_tracks.is_empty() {
         let mut parts: Vec<String> = audio_tracks
             .iter()
@@ -1425,30 +1600,24 @@ async fn spawn_hls_ffmpeg(
                 format!("a:{i},agroup:aud,language:{},name:audio_{i}{def}", t.language)
             })
             .collect();
-        if low_latency_transcode {
-            parts.push("v:0,agroup:aud,name:v360".to_string());
-            parts.push("v:1,agroup:aud,name:v720".to_string());
-        } else {
-            parts.push("v:0,agroup:aud".to_string());
-        }
+        parts.push(video_map_entries(true));
         parts.join(" ")
     } else if fallback_audio {
-        if low_latency_transcode {
-            "a:0,agroup:aud,language:und,name:audio_0,default:yes v:0,agroup:aud,name:v360 v:1,agroup:aud,name:v720"
-                .to_string()
-        } else {
-            "a:0,agroup:aud,language:und,name:audio_0,default:yes v:0,agroup:aud".to_string()
-        }
-    } else if low_latency_transcode {
-        "v:0,name:v360 v:1,name:v720".to_string()
+        format!(
+            "a:0,agroup:aud,language:und,name:audio_0,default:yes {}",
+            video_map_entries(true)
+        )
     } else {
-        "v:0".to_string()
+        video_map_entries(false)
     };
 
     let seg_pattern = gen_dir.join("seg_%v_%05d.m4s");
     let playlist_pattern = gen_dir.join("stream_%v.m3u8");
 
     cmd.args(["-f", "hls", "-hls_time", if low_latency_transcode { "1" } else { "2" }]);
+    if !is_live_tv {
+        cmd.args(["-muxdelay", "0", "-muxpreload", "0"]);
+    }
     if is_live_tv {
         cmd.args([
             "-hls_list_size",
@@ -1669,6 +1838,50 @@ mod tests {
         assert!(!tmp.path().join("hls_sessions").join("old-sid").exists());
     }
 
+    #[test]
+    fn maps_widescreen_tiers_and_builds_1080p_and_2160p_ladders() {
+        assert_eq!(bucket_height_tier(Some(3840), Some(1608)), Some(2160));
+        assert_eq!(bucket_height_tier(Some(1920), Some(800)), Some(1080));
+        assert_eq!(bucket_height_tier(Some(1280), Some(536)), Some(720));
+        assert_eq!(bucket_height_tier(Some(640), Some(360)), Some(360));
+
+        assert_eq!(
+            build_vod_ladder(720, "adaptive", 1080)
+                .iter()
+                .map(|r| r.height_label)
+                .collect::<Vec<_>>(),
+            vec![360, 720]
+        );
+        assert_eq!(
+            build_vod_ladder(1080, "adaptive", 1080)
+                .iter()
+                .map(|r| r.height_label)
+                .collect::<Vec<_>>(),
+            vec![360, 720, 1080]
+        );
+        assert_eq!(
+            build_vod_ladder(2160, "adaptive", 1080)
+                .iter()
+                .map(|r| r.height_label)
+                .collect::<Vec<_>>(),
+            vec![360, 720, 1080]
+        );
+        assert_eq!(
+            build_vod_ladder(2160, "adaptive", 2160)
+                .iter()
+                .map(|r| r.height_label)
+                .collect::<Vec<_>>(),
+            vec![360, 720, 1080, 2160]
+        );
+        assert_eq!(
+            build_vod_ladder(2160, "original", 1080)
+                .iter()
+                .map(|r| r.height_label)
+                .collect::<Vec<_>>(),
+            vec![2160]
+        );
+    }
+
     #[tokio::test]
     async fn probes_and_transmuxes_multi_audio_mkv_into_hls() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1689,8 +1902,8 @@ mod tests {
                 "-i",
                 "testsrc=duration=3:size=320x180:rate=24",
             ])
-            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3"])
-            .args(["-f", "lavfi", "-i", "sine=frequency=880:duration=3"])
+            .args(["-f", "lavfi", "-i", "anullsrc=d=3"])
+            .args(["-f", "lavfi", "-i", "anullsrc=d=3"])
             .arg("-i")
             .arg(&srt_path)
             .args([
@@ -1774,6 +1987,7 @@ mod tests {
             &[],
             &gen_dir,
             true,
+            &[],
             &tracks,
             &sub_tracks,
             0.0,

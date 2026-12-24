@@ -55,6 +55,9 @@ export function MediaCard({
       tabIndex={0}
       onClick={onClick}
       onKeyDown={handleKeyDown}
+      onFocus={handleMouseEnter}
+      onBlur={clearPrefetchTimer}
+      onPointerDown={() => onPrefetchRef.current?.()}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={clearPrefetchTimer}
       className="group relative flex w-full cursor-pointer flex-col rounded-xl text-left outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B0B0F]"
