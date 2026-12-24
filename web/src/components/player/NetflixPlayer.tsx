@@ -24,7 +24,6 @@ import {
 } from "lucide-react";
 import { API_BASE, api, apiUrl, subscribeThumbJobEvents } from "../../api/client";
 import { useSubtitleStyles } from "../../hooks/useSubtitleStyles";
-import { markPrefsDirtyAndSync } from "../../services/syncClient";
 import type {
   AudioDubOption,
   Episode,
@@ -1216,7 +1215,6 @@ export function NetflixPlayer({
       } catch {
         // ignore storage errors
       }
-      markPrefsDirtyAndSync();
       flashBadge(
         mode === "auto"
           ? "Smart Fit"
