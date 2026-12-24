@@ -11,9 +11,17 @@ import type {
   PreparePlayResponse,
   SkipSegment,
   StreamsResponse,
+  SyncedHistoryItem,
+  SyncedLikeItem,
+  SyncStatusResponse,
   ThumbEvent,
   TitleDetailsResponse,
+  TombstoneEntry,
   TvChannelsResponse,
+  UserPrefs,
+  UserProfile,
+  UserWatchlist,
+  WatchlistItem,
 } from "../types/api";
 
 const RAW_API_BASE = (import.meta.env.VITE_API_BASE ?? "").trim().replace(/\/+$/, "");
@@ -38,6 +46,8 @@ export interface AuthStatusResponse {
   token_enabled?: boolean;
   firebase_project_id?: string | null;
   viewer?: string | null;
+  cloud_sync_enabled?: boolean;
+  profile?: UserProfile | null;
 }
 
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -112,8 +122,20 @@ function runPrefetch<T>(key: string, loader: () => Promise<T>): Promise<T> {
 export const api = {
   getAuthStatus: () => reqJson<AuthStatusResponse>("/api/auth/status"),
 
-  firebaseLogin: (token: string) =>
-    reqJson<{ ok: boolean }>("/api/auth/firebase", {
+  firebaseLogin: (token: string, opts?: { guest_user_id?: string; device_id?: string }) =>
+    reqJson<{ ok: boolean; profile?: UserProfile; cloud_sync_enabled?: boolean }>("/api/auth/firebase", {
+      method: "POST",
+      body: JSON.stringify({ token, ...(opts ?? {}) }),
+    }),
+
+  guestLogin: (device_id: string) =>
+    reqJson<{ ok: boolean; profile: UserProfile; cloud_sync_enabled?: boolean }>("/api/auth/guest", {
+      method: "POST",
+      body: JSON.stringify({ device_id }),
+    }),
+
+  linkFirebase: (token: string) =>
+    reqJson<{ ok: boolean; profile: UserProfile }>("/api/auth/link", {
       method: "POST",
       body: JSON.stringify({ token }),
     }),
@@ -128,6 +150,82 @@ export const api = {
     reqJson<{ ok: boolean; authenticated: boolean }>("/api/auth/logout", {
       method: "POST",
     }),
+
+  logoutAll: () =>
+    reqJson<{ ok: boolean; authenticated: boolean }>("/api/auth/logout-all", {
+      method: "POST",
+    }),
+
+  getAccountMe: () => reqJson<UserProfile>("/api/account/me"),
+
+  updateAccountMe: (patch: { display_name?: string; avatar_url?: string }) =>
+    reqJson<UserProfile>("/api/account/me", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  migrateGuest: (guest_user_id: string) =>
+    reqJson<{ ok: boolean; history_migrated: number; likes_migrated: number; lists_migrated: number }>(
+      "/api/account/migrate-guest",
+      { method: "POST", body: JSON.stringify({ guest_user_id }) },
+    ),
+
+  getSyncStatus: () => reqJson<SyncStatusResponse>("/api/sync/status"),
+
+  syncHistory: (payload: { items: SyncedHistoryItem[]; deleted_keys: TombstoneEntry[] }) =>
+    reqJson<{ revision: number; items: SyncedHistoryItem[]; deleted_keys: TombstoneEntry[] }>(
+      "/api/sync/history",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  syncLikes: (payload: { items: SyncedLikeItem[]; deleted_keys: TombstoneEntry[] }) =>
+    reqJson<{ revision: number; items: SyncedLikeItem[]; deleted_keys: TombstoneEntry[] }>(
+      "/api/sync/likes",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  syncLists: (payload: { lists: UserWatchlist[]; deleted_keys: TombstoneEntry[] }) =>
+    reqJson<{ revision: number; lists: UserWatchlist[]; deleted_keys: TombstoneEntry[] }>(
+      "/api/sync/lists",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  syncPrefs: (prefs: UserPrefs) =>
+    reqJson<{ revision: number; prefs: UserPrefs }>("/api/sync/prefs", {
+      method: "POST",
+      body: JSON.stringify({ prefs }),
+    }),
+
+  getResumeForTitle: (provider: string, subjectId: string) =>
+    reqJson<{ item: SyncedHistoryItem | null }>(
+      `/api/sync/resume/${encodeURIComponent(provider)}/${encodeURIComponent(subjectId)}`,
+    ),
+
+  getLists: () => reqJson<{ revision: number; lists: UserWatchlist[] }>("/api/lists"),
+
+  createList: (payload: { title: string; description?: string; items?: WatchlistItem[] }) =>
+    reqJson<UserWatchlist>("/api/lists", { method: "POST", body: JSON.stringify(payload) }),
+
+  updateList: (id: string, payload: { title?: string; description?: string }) =>
+    reqJson<UserWatchlist>(`/api/lists/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteList: (id: string) =>
+    reqJson<void>(`/api/lists/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  addListItem: (id: string, item: WatchlistItem) =>
+    reqJson<UserWatchlist>(`/api/lists/${encodeURIComponent(id)}/items`, {
+      method: "POST",
+      body: JSON.stringify(item),
+    }),
+
+  removeListItem: (id: string, provider: string, subjectId: string) =>
+    reqJson<UserWatchlist>(
+      `/api/lists/${encodeURIComponent(id)}/items/${encodeURIComponent(provider)}/${encodeURIComponent(subjectId)}`,
+      { method: "DELETE" },
+    ),
 
   getHome: () => reqJson<HomeResponse>("/api/home"),
 
@@ -274,6 +372,31 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  markWatched: (payload: {
+    provider: string;
+    subject_id: string;
+    title: string;
+    cover_url?: string | null;
+    is_series?: boolean;
+    release_year?: string | null;
+    season?: number;
+    episode?: number;
+    progress_seconds: number;
+    duration_seconds?: number | null;
+    completed?: boolean;
+    stream_filename?: string | null;
+  }) =>
+    reqJson<void>("/api/history/watched", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  removeHistoryItem: (provider: string, subjectId: string, season: number, episode: number) =>
+    reqJson<void>(
+      `/api/history/${encodeURIComponent(provider)}/${encodeURIComponent(subjectId)}/${season}/${episode}`,
+      { method: "DELETE" },
+    ),
 
   clearHistory: () => reqJson<void>("/api/history", { method: "DELETE" }),
 

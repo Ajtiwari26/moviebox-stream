@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::State;
 use axum::routing::{get, post};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use moviebox_tui::favorites::FavoriteItem;
 
 use crate::routes::catalog::proxied_poster;
 use crate::state::{ApiError, AppState, Library};
+use crate::sync_store::{like_key, now_ms, prune_tombstones};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -66,9 +68,11 @@ struct ToggleFavoriteResponse {
 }
 
 async fn toggle_favorite(
+    State(app): State<Arc<AppState>>,
     axum::Extension(state): axum::Extension<Arc<Library>>,
     Json(req): Json<ToggleFavoriteRequest>,
 ) -> Result<Json<ToggleFavoriteResponse>, ApiError> {
+    let key = like_key(&req.provider, &req.subject_id);
     let item = FavoriteItem {
         provider: req.provider,
         subject_id: req.subject_id,
@@ -91,6 +95,38 @@ async fn toggle_favorite(
         state.try_save_favorites(&guard)?;
         res
     };
+
+    let rev = {
+        let now = now_ms();
+        let mut sync = state
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        if now_favorited {
+            sync.likes_deleted.remove(&key);
+            sync.likes_updated_at.insert(key, now);
+        } else {
+            sync.likes_updated_at.remove(&key);
+            sync.likes_deleted.insert(key, now);
+        }
+        prune_tombstones(&mut sync.likes_deleted, now);
+        let r = now.max(sync.likes_revision + 1);
+        sync.likes_revision = r;
+        let _ = state.try_save_sync(&sync);
+        r
+    };
+
+    if let (Some(fs), Some(uid)) = (&app.firestore, &state.user_id)
+        && let Ok(doc) = state.export_likes_doc()
+    {
+        if let Err(e) = fs.set_json(&format!("users/{uid}/sync/likes"), &doc).await {
+            log::warn!("Cloud likes write failed for {uid}: {}", e.message);
+        } else {
+            app.accounts
+                .bump_revision_and_persist_user(&app, Some(uid), None, Some(rev), None, None)
+                .await;
+        }
+    }
 
     Ok(Json(ToggleFavoriteResponse {
         is_favorite: now_favorited,

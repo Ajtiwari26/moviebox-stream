@@ -1,0 +1,50 @@
+rules_version = '2';
+
+// =============================================================================
+// Cloud Firestore Security Rules — deploymate-flix
+// =============================================================================
+//
+// Access Model (Server-Only / Strict Default-Deny):
+//   - All Firestore reads and writes are performed exclusively server-side by
+//     the Rust Axum backend (`moviebox-stream-server`), authenticating with a
+//     dedicated GCP IAM Service Account (server-side IAM bypasses Firestore
+//     Security Rules by design).
+//   - Web (`web/src/components/FirebaseLogin.tsx`) uses `firebase/auth` with
+//     `inMemoryPersistence` solely to obtain a Firebase ID token, exchange it
+//     at `POST /api/auth/firebase`, and immediately call `signOut(auth)`.
+//   - Neither the web app nor future mobile clients access Firestore directly
+//     with a Firebase Client SDK; all client requests use opaque, revocable
+//     server-issued session tokens/cookies against the Rust API.
+//
+// Assumed Server-Managed Data (NO direct client SDK access):
+//   - Users, sessions, linked identity mappings, guest accounts, watch history,
+//     liked items, custom watchlists, preferences, and tombstones.
+//   - Because this repository is public, no client (authenticated or
+//     unauthenticated) may read, list, create, update, or delete any document
+//     or subcollection.
+//
+// Future Client-SDK Guidance (if direct client access is ever added):
+//   - Keep the `{document=**}` default-deny rule below as the catch-all.
+//   - Add explicit, narrow per-collection `match` blocks — never blanket
+//     `allow read: true;` or `allow read: if request.auth != null;` on PII.
+//   - Require authentication (`request.auth != null`), strict ownership
+//     (`request.auth.uid == userId`), and trusted authority claims (never
+//     client-supplied role or owner fields).
+//   - Call a domain validator function in BOTH `create` and `update` to enforce
+//     `keys().hasOnly(...)`, required fields (`hasAll(...)`), strict CEL types,
+//     string/list/map size limits (DoS protection), and immutable fields
+//     (e.g., `createdAt`, owner UID, role).
+//   - Keep sessions, linked identity mappings, guest accounts, and tombstones
+//     strictly server-only (`allow read, write: if false;`).
+//   - Verify rule changes with the Firebase Emulator Suite before deploying.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Deny all direct client reads (get, list) and writes (create, update,
+    // delete) across every document and subcollection at any depth.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

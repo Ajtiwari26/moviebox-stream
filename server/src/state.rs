@@ -576,12 +576,24 @@ pub struct ThumbJob {
 pub struct Library {
     paths: StoragePaths,
     pub viewer: bool,
+    pub user_id: Option<String>,
+    pub is_guest: bool,
     pub history: Mutex<HistoryManager>,
     pub favorites: Mutex<FavoritesManager>,
+    pub sync: Mutex<crate::sync_store::SyncSnapshot>,
 }
 
 impl Library {
     pub fn open(paths: StoragePaths, viewer: bool) -> Self {
+        Self::open_for_user(paths, viewer, None, false)
+    }
+
+    pub fn open_for_user(
+        paths: StoragePaths,
+        viewer: bool,
+        user_id: Option<String>,
+        is_guest: bool,
+    ) -> Self {
         let mut history = if paths.history_path.exists()
             && let Ok(content) = std::fs::read_to_string(&paths.history_path)
             && let Ok(mut parsed) = serde_json::from_str::<HistoryManager>(&content)
@@ -595,12 +607,30 @@ impl Library {
 
         let mut favorites = FavoritesManager::load_from_path(&paths.favorites_path);
         favorites.set_storage_path(paths.favorites_path.clone());
+
+        let sync_path = paths.history_path.with_file_name("sync_state.json");
+        let sync = if sync_path.exists()
+            && let Ok(raw) = std::fs::read_to_string(&sync_path)
+            && let Ok(parsed) = serde_json::from_str::<crate::sync_store::SyncSnapshot>(&raw)
+        {
+            parsed
+        } else {
+            crate::sync_store::SyncSnapshot::default()
+        };
+
         Self {
             paths,
             viewer,
+            user_id,
+            is_guest,
             history: Mutex::new(history),
             favorites: Mutex::new(favorites),
+            sync: Mutex::new(sync),
         }
+    }
+
+    pub fn sync_state_path(&self) -> PathBuf {
+        self.paths.history_path.with_file_name("sync_state.json")
     }
 
     pub(crate) fn owner(&self) -> &std::path::Path {
@@ -624,6 +654,160 @@ impl Library {
             .try_save_to_path(&self.paths.favorites_path)
             .map_err(|e| ApiError::internal(format!("Failed saving favorites: {e}")))
     }
+
+    pub fn try_save_sync(&self, guard: &crate::sync_store::SyncSnapshot) -> Result<(), ApiError> {
+        let json = serde_json::to_string_pretty(guard)
+            .map_err(|e| ApiError::internal(format!("Failed serializing sync state: {e}")))?;
+        moviebox_tui::cache::atomic_write_file(&self.sync_state_path(), json.as_bytes())
+            .map_err(|e| ApiError::internal(format!("Failed saving sync state: {e}")))
+    }
+
+    pub fn export_history_doc(&self) -> Result<crate::sync_store::HistoryDoc, ApiError> {
+        let hist = self
+            .history
+            .lock()
+            .map_err(|_| ApiError::internal("History lock poisoned"))?;
+        let sync = self
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        let items = hist
+            .recent
+            .iter()
+            .map(|i| {
+                let k = crate::sync_store::history_key(&i.provider, &i.subject_id, i.season, i.episode);
+                let ts = sync
+                    .history_updated_at
+                    .get(&k)
+                    .copied()
+                    .unwrap_or_else(|| (i.timestamp as i64).saturating_mul(1000));
+                crate::sync_store::SyncedHistoryItem::from_watch_item(i, ts)
+            })
+            .collect();
+        Ok(crate::sync_store::HistoryDoc {
+            items,
+            deleted: sync.history_deleted.clone(),
+            revision: sync.history_revision,
+        })
+    }
+
+    pub fn export_likes_doc(&self) -> Result<crate::sync_store::LikesDoc, ApiError> {
+        let favs = self
+            .favorites
+            .lock()
+            .map_err(|_| ApiError::internal("Favorites lock poisoned"))?;
+        let sync = self
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        let items = favs
+            .items
+            .iter()
+            .map(|i| {
+                let k = crate::sync_store::like_key(&i.provider, &i.subject_id);
+                let ts = sync
+                    .likes_updated_at
+                    .get(&k)
+                    .copied()
+                    .unwrap_or_else(|| (i.added_at as i64).saturating_mul(1000));
+                crate::sync_store::SyncedLikeItem::from_fav(i, ts)
+            })
+            .collect();
+        Ok(crate::sync_store::LikesDoc {
+            items,
+            deleted: sync.likes_deleted.clone(),
+            revision: sync.likes_revision,
+        })
+    }
+
+    pub fn export_lists_doc(&self) -> Result<crate::sync_store::ListsDoc, ApiError> {
+        let sync = self
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        Ok(crate::sync_store::ListsDoc {
+            lists: sync.lists.clone(),
+            deleted: sync.lists_deleted.clone(),
+            revision: sync.lists_revision,
+        })
+    }
+
+    pub fn export_prefs_doc(&self) -> Result<crate::sync_store::PrefsDoc, ApiError> {
+        let sync = self
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        Ok(crate::sync_store::PrefsDoc {
+            prefs: sync.prefs.clone(),
+            revision: sync.prefs_revision,
+        })
+    }
+
+    pub fn apply_history_doc(&self, doc: crate::sync_store::HistoryDoc) -> Result<(), ApiError> {
+        let mut hist = self
+            .history
+            .lock()
+            .map_err(|_| ApiError::internal("History lock poisoned"))?;
+        let mut sync = self
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        hist.recent = doc.items.iter().map(|i| i.to_watch_item()).collect();
+        sync.history_updated_at = doc
+            .items
+            .iter()
+            .map(|i| (i.key(), i.updated_at_ms))
+            .collect();
+        sync.history_deleted = doc.deleted;
+        sync.history_revision = doc.revision;
+        let _ = self.try_save_history(&hist);
+        let _ = self.try_save_sync(&sync);
+        Ok(())
+    }
+
+    pub fn apply_likes_doc(&self, doc: crate::sync_store::LikesDoc) -> Result<(), ApiError> {
+        let mut favs = self
+            .favorites
+            .lock()
+            .map_err(|_| ApiError::internal("Favorites lock poisoned"))?;
+        let mut sync = self
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        favs.items = doc.items.iter().map(|i| i.to_fav()).collect();
+        favs.rebuild_index();
+        sync.likes_updated_at = doc
+            .items
+            .iter()
+            .map(|i| (i.key(), i.updated_at_ms))
+            .collect();
+        sync.likes_deleted = doc.deleted;
+        sync.likes_revision = doc.revision;
+        let _ = self.try_save_favorites(&favs);
+        let _ = self.try_save_sync(&sync);
+        Ok(())
+    }
+
+    pub fn apply_lists_doc(&self, doc: crate::sync_store::ListsDoc) -> Result<(), ApiError> {
+        let mut sync = self
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        sync.lists = doc.lists;
+        sync.lists_deleted = doc.deleted;
+        sync.lists_revision = doc.revision;
+        self.try_save_sync(&sync)
+    }
+
+    pub fn apply_prefs_doc(&self, doc: crate::sync_store::PrefsDoc) -> Result<(), ApiError> {
+        let mut sync = self
+            .sync
+            .lock()
+            .map_err(|_| ApiError::internal("Sync lock poisoned"))?;
+        sync.prefs = doc.prefs;
+        sync.prefs_revision = doc.revision;
+        self.try_save_sync(&sync)
+    }
 }
 
 pub struct AppState {
@@ -641,6 +825,7 @@ pub struct AppState {
     pub poster_cache: Arc<RwLock<PosterCache>>,
     pub library: Arc<Library>,
     pub accounts: crate::accounts::Accounts,
+    pub firestore: Option<Arc<crate::firestore::FirestoreClient>>,
     pub transcodes: Arc<RwLock<HashMap<String, Arc<TranscodeSession>>>>,
     pub transcode_semaphore: Arc<tokio::sync::Semaphore>,
     pub thumb_jobs: Arc<RwLock<HashMap<String, Arc<ThumbJob>>>>,
@@ -691,6 +876,7 @@ impl AppState {
             .build()
             .unwrap_or_else(|_| http.clone());
 
+        let firestore = crate::firestore::FirestoreClient::from_env(http.clone());
         let library = Arc::new(Library::open(paths.clone(), false));
         let (thumb_tx, _) = broadcast::channel(64);
 
@@ -711,6 +897,7 @@ impl AppState {
             poster_cache: Arc::new(RwLock::new(PosterCache::default())),
             library,
             accounts,
+            firestore,
             transcodes: Arc::new(RwLock::new(HashMap::new())),
             transcode_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             thumb_jobs: Arc::new(RwLock::new(HashMap::new())),

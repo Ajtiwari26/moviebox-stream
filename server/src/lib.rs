@@ -1,11 +1,13 @@
 pub mod accounts;
 pub mod cache;
 pub mod ffmpeg;
+pub mod firestore;
 pub mod relay;
 pub mod routes;
 pub mod security;
 pub mod state;
 pub mod subtitles;
+pub mod sync_store;
 pub mod thumbs;
 
 use std::path::PathBuf;

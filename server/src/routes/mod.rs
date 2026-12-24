@@ -5,6 +5,7 @@ pub mod downloads;
 pub mod favorites;
 pub mod history;
 pub mod playback;
+pub mod sync;
 pub mod tv;
 
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ pub fn build_router(state: Arc<AppState>, static_dist: Option<PathBuf>) -> Route
         .merge(playback::routes())
         .merge(history::routes())
         .merge(favorites::routes())
+        .merge(sync::routes())
         .merge(tv::routes())
         .merge(addons::routes())
         .merge(config::routes())

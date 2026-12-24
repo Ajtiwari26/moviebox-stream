@@ -1,17 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Bookmark,
   Check,
   Download,
   Heart,
   Loader2,
   Play,
+  Plus,
   Star,
   Subtitles,
 } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, apiUrl } from "../api/client";
-import type { StreamOption, SubtitleOption, TitleDetailsResponse } from "../types/api";
+import type { StreamOption, SubtitleOption, TitleDetailsResponse, UserWatchlist } from "../types/api";
 import { formatBytes, formatTime, providerLabel } from "../utils/format";
 
 export function DetailsPage({ viewer }: { viewer: boolean }) {
@@ -34,6 +36,9 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
   const [downloadPickerOpen, setDownloadPickerOpen] = useState(false);
   const [favoriteError, setFavoriteError] = useState<string | null>(null);
   const [togglingFavorite, setTogglingFavorite] = useState(false);
+  const [listPickerOpen, setListPickerOpen] = useState(false);
+  const [watchlists, setWatchlists] = useState<UserWatchlist[]>([]);
+  const [newListName, setNewListName] = useState("");
   const streamReqSeqRef = useRef(0);
   const favInFlightRef = useRef(false);
 
@@ -60,6 +65,32 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
         const resumeEp = res.resume?.episode && res.resume.episode > 0 ? res.resume.episode : 1;
         setSelectedSeason(resumeSeason);
         setSelectedEpisode(resumeEp);
+        // Instant cross-device resume check (mirrors Knot's /user-knot/:sourceKey)
+        api
+          .getResumeForTitle(provider, activeSubjectId)
+          .then((fresh) => {
+            if (cancelled || !fresh.item) return;
+            const r = fresh.item;
+            setTitleData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    resume: {
+                      season: r.season,
+                      episode: r.episode,
+                      progress_seconds: r.progress_seconds,
+                      duration_seconds: r.duration_seconds,
+                      progress_pct: r.duration_seconds
+                        ? Math.min(100, (r.progress_seconds / r.duration_seconds) * 100)
+                        : null,
+                    },
+                  }
+                : prev,
+            );
+            if (r.season > 0) setSelectedSeason(r.season);
+            if (r.episode > 0) setSelectedEpisode(r.episode);
+          })
+          .catch(() => undefined);
       })
       .catch((err) => {
         if (!cancelled) setDetailsError(err instanceof Error ? err.message : "Failed loading details");
@@ -363,6 +394,100 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
                 )}
                 {titleData?.is_favorite ? "In Favorites" : "Add to Favorites"}
               </button>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !listPickerOpen;
+                    setListPickerOpen(next);
+                    if (next) {
+                      api.getLists().then((r) => setWatchlists(r.lists)).catch(() => undefined);
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/5 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-white/15"
+                >
+                  <Bookmark className="h-4 w-4" />
+                  + List
+                </button>
+                {listPickerOpen && (
+                  <div className="absolute left-0 top-14 z-30 w-64 rounded-2xl border border-[#26262E] bg-[#131317] p-3 shadow-2xl">
+                    <p className="mb-2 text-xs font-semibold text-[#A1A1AA]">Save to Watchlist</p>
+                    <div className="max-h-48 space-y-1 overflow-y-auto">
+                      {watchlists.map((wl) => {
+                        const saved = wl.items.some(
+                          (i) => i.provider === provider && i.subject_id === details.id.value,
+                        );
+                        return (
+                          <button
+                            key={wl.id}
+                            type="button"
+                            onClick={async () => {
+                              const updated = saved
+                                ? await api.removeListItem(wl.id, provider, details.id.value)
+                                : await api.addListItem(wl.id, {
+                                    provider,
+                                    subject_id: details.id.value,
+                                    title: details.title,
+                                    cover_url: details.poster_url,
+                                    stype: isSeries ? 2 : 1,
+                                    release_year: details.year ?? "",
+                                    added_at_ms: Date.now(),
+                                  });
+                              setWatchlists((prev) => prev.map((l) => (l.id === wl.id ? updated : l)));
+                              setDownloadToast(saved ? `Removed from ${wl.title}` : `Saved to ${wl.title}`);
+                              setTimeout(() => setDownloadToast(null), 2200);
+                            }}
+                            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs text-white hover:bg-white/10"
+                          >
+                            <span className="truncate">{wl.title}</span>
+                            {saved && <Check className="h-3.5 w-3.5 text-[#E50914]" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <form
+                      className="mt-2 flex gap-1.5 border-t border-[#1F1F23] pt-2"
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const name = newListName.trim();
+                        if (!name) return;
+                        const created = await api.createList({
+                          title: name,
+                          items: [
+                            {
+                              provider,
+                              subject_id: details.id.value,
+                              title: details.title,
+                              cover_url: details.poster_url,
+                              stype: isSeries ? 2 : 1,
+                              release_year: details.year ?? "",
+                              added_at_ms: Date.now(),
+                            },
+                          ],
+                        });
+                        setWatchlists((prev) => [created, ...prev]);
+                        setNewListName("");
+                        setDownloadToast(`Created "${created.title}"`);
+                        setTimeout(() => setDownloadToast(null), 2200);
+                      }}
+                    >
+                      <input
+                        value={newListName}
+                        onChange={(e) => setNewListName(e.target.value)}
+                        placeholder="New list…"
+                        className="min-w-0 flex-1 rounded-lg border border-[#26262E] bg-[#0B0B0F] px-2.5 py-1.5 text-xs text-white outline-none focus:border-[#E50914]"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-lg bg-[#E50914] px-2.5 py-1.5 text-xs font-semibold text-white"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  </div>
+                )}
+              </div>
 
               {subtitles.length > 0 && (
                 <span className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#131317] px-3.5 py-2.5 text-xs text-[#D4D4D8]">

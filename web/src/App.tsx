@@ -12,9 +12,12 @@ import { AddonsPage } from "./pages/AddonsPage";
 import { DetailsPage } from "./pages/DetailsPage";
 import { DownloadsPage } from "./pages/DownloadsPage";
 import { FavoritesPage } from "./pages/FavoritesPage";
+import { HistoryPage } from "./pages/HistoryPage";
 import { HomePage } from "./pages/HomePage";
+import { ListsPage } from "./pages/ListsPage";
 import { LiveTvPage } from "./pages/LiveTvPage";
 import { WatchPage } from "./pages/WatchPage";
+import { checkAndSyncAll, prepareAccountSession } from "./services/syncClient";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -89,7 +92,13 @@ function countActiveDownloads(map: Map<string, DownloadJob["status"]>): number {
   return count;
 }
 
-function AppShell({ account }: { account: AuthStatusResponse | null }) {
+function AppShell({
+  account,
+  onAccountChanged,
+}: {
+  account: AuthStatusResponse | null;
+  onAccountChanged: () => void;
+}) {
   const viewer = Boolean(account?.viewer);
   const location = useLocation();
   const navigate = useNavigate();
@@ -143,7 +152,27 @@ function AppShell({ account }: { account: AuthStatusResponse | null }) {
       cancelled = true;
       unsub();
     };
-  }, []);
+  }, [viewer]);
+
+  // Knot-style lightweight revision check on mount, window focus, reconnect, and every 60s when visible
+  useEffect(() => {
+    void checkAndSyncAll(false);
+    const onFocusOrOnline = () => {
+      if (document.visibilityState === "visible") {
+        void checkAndSyncAll(false);
+      }
+    };
+    window.addEventListener("focus", onFocusOrOnline);
+    window.addEventListener("online", onFocusOrOnline);
+    document.addEventListener("visibilitychange", onFocusOrOnline);
+    const interval = window.setInterval(onFocusOrOnline, 60_000);
+    return () => {
+      window.removeEventListener("focus", onFocusOrOnline);
+      window.removeEventListener("online", onFocusOrOnline);
+      document.removeEventListener("visibilitychange", onFocusOrOnline);
+      window.clearInterval(interval);
+    };
+  }, [account?.profile?.user_id]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -185,6 +214,8 @@ function AppShell({ account }: { account: AuthStatusResponse | null }) {
           <Route path="/watch/:provider/:id" element={<WatchPage viewer={viewer} />} />
           <Route path="/live" element={<LiveTvPage viewer={viewer} />} />
           <Route path="/favorites" element={<FavoritesPage />} />
+          <Route path="/lists" element={<ListsPage />} />
+          <Route path="/history" element={<HistoryPage />} />
           <Route path="/downloads" element={viewer ? <HomePage /> : <DownloadsPage onJobsChange={syncDownloadsList} />} />
           <Route path="/addons" element={viewer ? <HomePage /> : <AddonsPage />} />
         </Routes>
@@ -196,7 +227,12 @@ function AppShell({ account }: { account: AuthStatusResponse | null }) {
         onClose={() => setSearchOpen(false)}
         onSelectProvider={handleChangeProvider}
       />
-      <SettingsModal account={account} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsModal
+        account={account}
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onAccountChanged={onAccountChanged}
+      />
     </div>
   );
 }
@@ -212,6 +248,9 @@ export function App() {
     api
       .getAuthStatus()
       .then((res) => {
+        if (res.profile?.user_id) {
+          prepareAccountSession(res.profile.user_id, res.profile.is_guest);
+        }
         setAccount(res);
         setAuthState(res.auth_required && !res.authenticated ? "required" : "ready");
       })
@@ -247,7 +286,7 @@ export function App() {
 
   return (
     <BrowserRouter>
-      <AppShell account={account} />
+      <AppShell account={account} onAccountChanged={checkAuth} />
     </BrowserRouter>
   );
 }

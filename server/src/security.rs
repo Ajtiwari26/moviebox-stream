@@ -178,6 +178,7 @@ pub fn allowed_cors_layer() -> CorsLayer {
             header::ACCEPT,
             header::RANGE,
             HeaderName::from_static("x-api-token"),
+            HeaderName::from_static("x-client-type"),
             HeaderName::from_static("last-event-id"),
         ])
         .expose_headers([
@@ -194,11 +195,37 @@ struct AuthStatusResponse {
     token_enabled: bool,
     firebase_project_id: Option<String>,
     viewer: Option<String>,
+    cloud_sync_enabled: bool,
+    profile: Option<crate::accounts::UserProfileDto>,
 }
 
 #[derive(Deserialize)]
 struct AuthLoginRequest {
     token: String,
+    #[serde(default)]
+    guest_user_id: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    client: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GuestLoginRequest {
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    client: Option<String>,
+}
+
+fn wants_mobile_token(headers: &HeaderMap, client: Option<&str>) -> bool {
+    if client.is_some_and(|c| c.eq_ignore_ascii_case("mobile")) {
+        return true;
+    }
+    headers
+        .get("x-client-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("mobile"))
 }
 
 fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
@@ -266,18 +293,23 @@ async fn auth_status(
     let expected = configured_api_token(&state);
     let required = expected.is_some() || state.accounts.project.is_some();
     let provided = extract_token_from_headers(&headers);
-    let admin = expected.zip(provided.as_deref())
-        .is_some_and(|(a,b)| constant_time_eq(a.as_bytes(), b.as_bytes()));
-    let viewer = match provided {
-        Some(id) if !admin => state.accounts.get(&id).await.map(|s| s.label),
+    let admin = expected
+        .zip(provided.as_deref())
+        .is_some_and(|(a, b)| constant_time_eq(a.as_bytes(), b.as_bytes()));
+    let session = match provided {
+        Some(ref id) if !admin => state.accounts.resolve_session(&state, id).await,
         _ => None,
     };
+    let viewer = session.as_ref().map(|s| s.label.clone());
+    let profile = session.map(|s| s.profile);
     Json(AuthStatusResponse {
         auth_required: required,
         authenticated: !required || admin || viewer.is_some(),
         token_enabled: expected.is_some(),
         firebase_project_id: state.accounts.project.clone(),
         viewer,
+        cloud_sync_enabled: state.firestore.is_some(),
+        profile,
     })
 }
 
@@ -286,12 +318,84 @@ async fn auth_firebase(
     headers: HeaderMap,
     Json(payload): Json<AuthLoginRequest>,
 ) -> Result<Response, crate::state::ApiError> {
-    let id = state.accounts.login(&state, &payload.token).await?;
-    if let Some(old) = extract_cookie_token(&headers) {
-        state.accounts.revoke(&old).await;
+    let existing_token = extract_token_from_headers(&headers);
+    let current_guest_uid = match existing_token.as_deref() {
+        Some(old) => state
+            .accounts
+            .resolve_session(&state, old)
+            .await
+            .filter(|s| s.is_guest)
+            .map(|s| s.user_id),
+        None => None,
+    };
+    let (id, profile) = state
+        .accounts
+        .login_with_options(
+            &state,
+            &payload.token,
+            payload.guest_user_id.as_deref(),
+            payload.device_id.as_deref(),
+            current_guest_uid.as_deref(),
+        )
+        .await?;
+    if let Some(old) = existing_token {
+        state.accounts.revoke(&state, &old).await;
     }
     let cookie = build_session_cookie(&id, crate::accounts::TTL, is_https_request(&headers));
-    Ok(([(header::SET_COOKIE, cookie)], Json(serde_json::json!({"ok": true}))).into_response())
+    let mut body = serde_json::json!({
+        "ok": true,
+        "profile": profile,
+        "cloud_sync_enabled": state.firestore.is_some()
+    });
+    if wants_mobile_token(&headers, payload.client.as_deref()) {
+        body["session_token"] = serde_json::Value::String(id);
+    }
+    Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
+}
+
+async fn auth_guest(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<GuestLoginRequest>,
+) -> Result<Response, crate::state::ApiError> {
+    let dev = payload
+        .device_id
+        .as_deref()
+        .unwrap_or("")
+        .trim();
+    let (id, profile) = state.accounts.login_guest(&state, dev).await?;
+    if let Some(old) = extract_token_from_headers(&headers) {
+        state.accounts.revoke(&state, &old).await;
+    }
+    let cookie = build_session_cookie(&id, crate::accounts::TTL, is_https_request(&headers));
+    let mut body = serde_json::json!({
+        "ok": true,
+        "profile": profile,
+        "cloud_sync_enabled": state.firestore.is_some()
+    });
+    if wants_mobile_token(&headers, payload.client.as_deref()) {
+        body["session_token"] = serde_json::Value::String(id);
+    }
+    Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
+}
+
+async fn auth_link(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AuthLoginRequest>,
+) -> Result<Json<serde_json::Value>, crate::state::ApiError> {
+    let tok = extract_token_from_headers(&headers)
+        .ok_or_else(|| crate::state::ApiError::forbidden("Sign in first to link accounts"))?;
+    let session = state
+        .accounts
+        .resolve_session(&state, &tok)
+        .await
+        .ok_or_else(|| crate::state::ApiError::forbidden("Session expired. Sign in again."))?;
+    let profile = state
+        .accounts
+        .link_firebase(&state, &session.user_id, &payload.token)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true, "profile": profile })))
 }
 
 async fn auth_login(
@@ -349,8 +453,8 @@ async fn auth_login(
 }
 
 async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(id) = extract_cookie_token(&headers) {
-        state.accounts.revoke(&id).await;
+    if let Some(id) = extract_token_from_headers(&headers) {
+        state.accounts.revoke(&state, &id).await;
     }
     let secure = is_https_request(&headers);
     let cookie = build_session_cookie("", 0, secure);
@@ -365,13 +469,38 @@ async fn auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     resp
 }
 
-/// Public auth routes used by the browser login gate when `MOVIEBOX_API_TOKEN` is configured.
+async fn auth_logout_all(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(id) = extract_token_from_headers(&headers)
+        && let Some(session) = state.accounts.resolve_session(&state, &id).await
+    {
+        let _ = state
+            .accounts
+            .revoke_all_for_user(&state, &session.user_id)
+            .await;
+    }
+    let secure = is_https_request(&headers);
+    let cookie = build_session_cookie("", 0, secure);
+    let mut resp = (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "authenticated": false })),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+/// Public auth routes used by browser and mobile clients.
 pub fn auth_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/firebase", post(auth_firebase))
+        .route("/api/auth/guest", post(auth_guest))
+        .route("/api/auth/link", post(auth_link))
         .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/logout-all", post(auth_logout_all))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -450,15 +579,25 @@ pub async fn api_auth_middleware(
         req.extensions_mut().insert(state.library.clone());
         return next.run(req).await;
     }
-    if let Some(id) = extract_cookie_token(req.headers())
-        && let Some(session) = state.accounts.get(&id).await
+    if let Some(id) = extract_request_token(&req)
+        && let Some(session) = state.accounts.resolve_session(&state, &id).await
     {
-        if path.starts_with("/api/downloads") || path.starts_with("/api/addons")
-            || path == "/api/config" || path == "/api/tv/playlists" {
-            return crate::state::ApiError::forbidden("Administrator access required").into_response();
+        if path.starts_with("/api/downloads")
+            || path.starts_with("/api/addons")
+            || path == "/api/config"
+            || path == "/api/tv/playlists"
+        {
+            return crate::state::ApiError::forbidden("Administrator access required")
+                .into_response();
         }
-        if let Some(sid) = path.strip_prefix("/api/player/").and_then(|s| s.split('/').next())
-            && !state.transcodes.read().await.get(sid)
+        if let Some(sid) = path
+            .strip_prefix("/api/player/")
+            .and_then(|s| s.split('/').next())
+            && !state
+                .transcodes
+                .read()
+                .await
+                .get(sid)
                 .is_some_and(|s| s.owner == session.library.owner())
         {
             return StatusCode::NOT_FOUND.into_response();

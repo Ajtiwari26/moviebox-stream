@@ -1,4 +1,4 @@
-import { Film, Tv, Heart, Download, Puzzle, Search, Settings } from "lucide-react";
+import { Bookmark, Clock, Film, Tv, Heart, Download, Puzzle, Search, Settings } from "lucide-react";
 import { NavLink } from "react-router-dom";
 import { normalizeProviderKey, PROVIDERS } from "../utils/format";
 
@@ -21,7 +21,7 @@ export function Navbar({
 }: NavbarProps) {
   const normalizedActive = normalizeProviderKey(activeProvider);
   const navClass = ({ isActive }: { isActive: boolean }) =>
-    `flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-medium transition-colors ${
+    `flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-medium transition-colors xl:px-3.5 xl:text-sm ${
       isActive
         ? "bg-white/15 text-white"
         : "text-[#A1A1AA] hover:bg-white/5 hover:text-white"
@@ -29,8 +29,8 @@ export function Navbar({
 
   return (
     <header className="sticky top-0 z-40 border-b border-[#1F1F23] bg-[#0B0B0F]/85 backdrop-blur-xl">
-      <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-4 px-5 py-3">
-        <div className="flex items-center gap-6">
+      <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-3 px-4 py-3 sm:px-5">
+        <div className="flex min-w-0 items-center gap-3 xl:gap-6">
           <NavLink to="/" className="flex items-center gap-2.5">
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#E50914] font-display text-lg font-extrabold tracking-tight text-white shadow-lg shadow-[#E50914]/30">
               M
@@ -58,6 +58,14 @@ export function Navbar({
               <Heart className="h-4 w-4" />
               Favorites
             </NavLink>
+            <NavLink to="/lists" className={navClass}>
+              <Bookmark className="h-4 w-4" />
+              Lists
+            </NavLink>
+            <NavLink to="/history" className={navClass}>
+              <Clock className="h-4 w-4" />
+              History
+            </NavLink>
             {!viewer && <>
               <NavLink to="/downloads" className={navClass}>
                 <Download className="h-4 w-4" />
@@ -76,8 +84,8 @@ export function Navbar({
           </nav>
         </div>
 
-        <div className="flex items-center gap-3">
-          <div className="hidden items-center rounded-full border border-[#26262E] bg-[#131317] p-0.5 lg:flex">
+        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+          <div className="hidden items-center rounded-full border border-[#26262E] bg-[#131317] p-0.5 2xl:flex">
             {PROVIDERS.map((p) => (
               <button
                 key={p.id}
@@ -98,11 +106,11 @@ export function Navbar({
             type="button"
             aria-label="Search titles"
             onClick={onOpenSearch}
-            className="flex items-center gap-2 rounded-full border border-[#26262E] bg-[#131317] px-3.5 py-1.5 text-sm text-[#A1A1AA] transition-colors hover:border-white/25 hover:text-white"
+            className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-[#26262E] bg-[#131317] px-3 py-1.5 text-sm text-[#A1A1AA] transition-colors hover:border-white/25 hover:text-white"
           >
             <Search className="h-4 w-4" />
-            <span className="hidden sm:inline">Search titles...</span>
-            <kbd className="hidden rounded bg-white/10 px-1.5 py-0.5 font-mono-tech text-[10px] text-[#A1A1AA] sm:inline">
+            <span className="hidden xl:inline">Search titles...</span>
+            <kbd className="hidden rounded bg-white/10 px-1.5 py-0.5 font-mono-tech text-[10px] text-[#A1A1AA] xl:inline">
               ⌘K
             </kbd>
           </button>
@@ -111,7 +119,7 @@ export function Navbar({
             type="button"
             onClick={onOpenSettings}
             aria-label="Open Settings"
-            className="flex h-9 w-9 items-center justify-center rounded-full border border-[#26262E] bg-[#131317] text-[#A1A1AA] transition-colors hover:border-white/25 hover:text-white"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#26262E] bg-[#131317] text-[#A1A1AA] transition-colors hover:border-white/25 hover:text-white"
           >
             <Settings className="h-4 w-4" />
           </button>

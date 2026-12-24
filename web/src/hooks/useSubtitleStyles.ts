@@ -127,6 +127,17 @@ function resetStyles(): void {
   emitChange();
 }
 
+export function applySyncedSubtitleStyles(raw: unknown): void {
+  const next = sanitizeStyles(raw);
+  currentStyles = next;
+  writeToStorage(next);
+  emitChange();
+}
+
+export function getCurrentSubtitleStyles(): SubtitleStyleSettings {
+  return currentStyles;
+}
+
 export function useSubtitleStyles() {
   const styles = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   return { styles, updateStyle, resetStyles };

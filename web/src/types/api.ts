@@ -309,3 +309,100 @@ export interface SubtitleStyleSettings {
   edgeStyle: EdgeStyle;
   syncOffsetSecs: number;
 }
+
+export interface UserProfile {
+  user_id: string;
+  is_guest: boolean;
+  display_name: string;
+  avatar_url: string | null;
+  email: string | null;
+  phone_number: string | null;
+  linked_providers: string[];
+  history_revision: number;
+  likes_revision: number;
+  lists_revision: number;
+  prefs_revision: number;
+}
+
+export interface TombstoneEntry {
+  key: string;
+  deleted_at_ms: number;
+}
+
+export interface SyncStatusResponse {
+  history_revision: number;
+  likes_revision: number;
+  lists_revision: number;
+  prefs_revision: number;
+  server_time_ms: number;
+  cloud_sync_enabled: boolean;
+}
+
+export interface SyncedHistoryItem {
+  provider: string;
+  subject_id: string;
+  title: string;
+  cover_url: string | null;
+  stype: number;
+  release_year: string;
+  season: number;
+  episode: number;
+  timestamp: number;
+  duration_seconds: number | null;
+  progress_seconds: number;
+  completed: boolean;
+  stream_filename: string | null;
+  updated_at_ms: number;
+  device_id: string | null;
+}
+
+export interface SyncedLikeItem {
+  provider: string;
+  subject_id: string;
+  title: string;
+  cover_url: string | null;
+  stype: number;
+  release_year: string;
+  added_at: number;
+  updated_at_ms: number;
+}
+
+export interface WatchlistItem {
+  provider: string;
+  subject_id: string;
+  title: string;
+  cover_url: string | null;
+  stype: number;
+  release_year: string;
+  added_at_ms: number;
+}
+
+export interface UserWatchlist {
+  id: string;
+  title: string;
+  description: string;
+  cover_url: string | null;
+  poster_proxy_url?: string | null;
+  items: WatchlistItem[];
+  deleted_items: Record<string, number>;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UserPrefs {
+  subtitle_styles: {
+    font_size_px: number;
+    vertical_align: VerticalAlign;
+    vertical_offset_pct: number;
+    bg_opacity: number;
+    text_color: string;
+    edge_style: EdgeStyle;
+    sync_offset_secs: number;
+  };
+  video_fit_mode: "auto" | "fit" | "fill";
+  preferred_audio_lang: string | null;
+  preferred_sub_lang: string | null;
+  max_quality_height: number | null;
+  active_provider: string | null;
+  updated_at_ms: number;
+}

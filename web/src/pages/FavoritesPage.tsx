@@ -28,6 +28,9 @@ export function FavoritesPage() {
 
   useEffect(() => {
     void load();
+    const onSynced = () => void load();
+    window.addEventListener("moviebox:synced", onSynced);
+    return () => window.removeEventListener("moviebox:synced", onSynced);
   }, []);
 
   const handleRemove = async (fav: FavoriteItem) => {
