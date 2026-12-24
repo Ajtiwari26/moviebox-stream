@@ -230,6 +230,7 @@ export const api = {
     fetch(apiUrl(`/api/player/${encodeURIComponent(sid)}`), {
       method: "DELETE",
       credentials: "include",
+      keepalive: true,
     }).catch(() => undefined),
 
   getHistory: () => reqJson<HistoryResponse>("/api/history"),

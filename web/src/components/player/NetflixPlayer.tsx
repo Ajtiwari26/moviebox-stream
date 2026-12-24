@@ -11,6 +11,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Scan,
   Settings,
   SkipBack,
   SkipForward,
@@ -35,6 +36,14 @@ import { getDisplayTierHeight, QualitySelectorList } from "./QualityMenu";
 import { SeekbarWithPreview } from "./SeekbarWithPreview";
 import { SubtitleOverlay } from "./SubtitleOverlay";
 import { UpNextOverlay } from "./UpNextOverlay";
+import {
+  computeVideoScale,
+  detectFrameMargins,
+  nextVideoFitMode,
+  videoFitLabel,
+  type FrameMargins,
+  type VideoFitMode,
+} from "./videoFit";
 
 let shakaPolyfillsInstalled = false;
 
@@ -207,6 +216,23 @@ export function NetflixPlayer({
   const bufferExpandedRef = useRef(false);
   const lastStepRef = useRef(0);
   const [nativeHeight, setNativeHeight] = useState<number | null>(null);
+  const [nativeSize, setNativeSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
+    w: typeof window !== "undefined" ? window.innerWidth : 0,
+    h: typeof window !== "undefined" ? window.innerHeight : 0,
+  });
+  const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>(() => {
+    try {
+      const saved = localStorage.getItem("moviebox_video_fit_mode");
+      if (saved === "auto" || saved === "fit" || saved === "fill") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "auto";
+  });
+  const [detectedMargins, setDetectedMargins] = useState<FrameMargins | null>(null);
+  const cropSamplesRef = useRef<FrameMargins[]>([]);
+  const cropCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [activeSubtitleId, setActiveSubtitleId] = useState<string | null>(() => {
     const english = subtitles.find((s) => s.name.toLowerCase().includes("english"));
@@ -1097,6 +1123,122 @@ export function NetflixPlayer({
     flashBadge(v.muted ? "Muted" : "Unmuted");
   }, [flashBadge]);
 
+  const cycleVideoFitMode = useCallback(() => {
+    setVideoFitMode((prev) => {
+      const next = nextVideoFitMode(prev);
+      try {
+        localStorage.setItem("moviebox_video_fit_mode", next);
+      } catch {
+        // ignore storage errors
+      }
+      flashBadge(
+        next === "auto"
+          ? "Smart Fit"
+          : next === "fill"
+            ? "Fill Screen"
+            : "Original Fit",
+      );
+      return next;
+    });
+  }, [flashBadge]);
+
+  // Track player viewport dimensions for exact windowbox Smart Fit & Fill scaling.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      setViewportSize({
+        w: el.clientWidth || window.innerWidth,
+        h: el.clientHeight || window.innerHeight,
+      });
+    };
+    syncSize();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncSize) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", syncSize);
+    document.addEventListener("fullscreenchange", syncSize);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncSize);
+      document.removeEventListener("fullscreenchange", syncSize);
+    };
+  }, []);
+
+  // Reset baked-in black bar detection when switching video source/episode.
+  useEffect(() => {
+    cropSamplesRef.current = [];
+    setDetectedMargins(null);
+  }, [session.session_id]);
+
+  // Sample bright frames on a tiny offscreen canvas to detect baked-in letterbox/pillarbox bars.
+  useEffect(() => {
+    if (videoFitMode === "fit" || !playing) return;
+    if (detectedMargins && cropSamplesRef.current.length >= 2) return;
+    const sample = () => {
+      const v = videoRef.current;
+      if (!v || v.readyState < 2 || v.videoWidth < 64 || v.videoHeight < 64) return;
+      if (cropSamplesRef.current.length >= 3) return;
+      try {
+        let canvas = cropCanvasRef.current;
+        if (!canvas) {
+          canvas = document.createElement("canvas");
+          canvas.width = 160;
+          canvas.height = 90;
+          cropCanvasRef.current = canvas;
+        }
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(v, 0, 0, 160, 90);
+        const img = ctx.getImageData(0, 0, 160, 90);
+        const m = detectFrameMargins(img.data, 160, 90);
+        if (!m) return;
+        const nextSamples = [...cropSamplesRef.current, m];
+        cropSamplesRef.current = nextSamples;
+        if (nextSamples.length >= 2) {
+          // Use the minimum detected bar across agreed bright frames so dark edges never over-crop.
+          const agreedTop = Math.min(...nextSamples.map((s) => s.top));
+          const agreedBottom = Math.min(...nextSamples.map((s) => s.bottom));
+          const agreedLeft = Math.min(...nextSamples.map((s) => s.left));
+          const agreedRight = Math.min(...nextSamples.map((s) => s.right));
+          const topSpread = Math.max(...nextSamples.map((s) => s.top)) - agreedTop;
+          const leftSpread = Math.max(...nextSamples.map((s) => s.left)) - agreedLeft;
+          if (topSpread <= 0.04 && leftSpread <= 0.04) {
+            setDetectedMargins({
+              top: agreedTop,
+              bottom: agreedBottom,
+              left: agreedLeft,
+              right: agreedRight,
+              meanLuma: m.meanLuma,
+            });
+          } else if (nextSamples.length >= 3) {
+            cropSamplesRef.current = [m];
+          }
+        }
+      } catch {
+        // Ignore CORS-tainted canvas frames; Fill mode still works via video dimensions.
+      }
+    };
+    const timer = window.setInterval(sample, 1800);
+    const first = window.setTimeout(sample, 600);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(first);
+    };
+  }, [detectedMargins, playing, videoFitMode]);
+
+  const videoTransformScale = useMemo(
+    () =>
+      computeVideoScale(
+        viewportSize.w,
+        viewportSize.h,
+        nativeSize.w,
+        nativeSize.h,
+        detectedMargins,
+        videoFitMode,
+      ),
+    [detectedMargins, nativeSize.h, nativeSize.w, videoFitMode, viewportSize.h, viewportSize.w],
+  );
+
   const toggleFullscreen = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -1368,10 +1510,11 @@ export function NetflixPlayer({
       const stable = stableSinceRef.current ? (now - stableSinceRef.current) / 1000 : 0;
       const cap = nextCeiling(uniqueHeights, ceilingRef.current, selectedHeight, ahead, stable);
       // Keep the opening queue short so low-resolution frames do not delay
-      // the first upgrade. Grow it once throughput and stability are known.
-      if (stable >= 4 && !bufferExpandedRef.current) {
+      // the first upgrade, then aggressively buffer 30-40s ahead and require
+      // a 2.5s cushion after any rebuffer to prevent stop-and-play oscillation.
+      if (stable >= 1.5 && !bufferExpandedRef.current) {
         bufferExpandedRef.current = true;
-        player.configure({ streaming: { bufferingGoal: 40, rebufferingGoal: 3 } });
+        player.configure({ streaming: { bufferingGoal: 40, rebufferingGoal: 2.5 } });
       }
       if (cap === ceilingRef.current || (cap > ceilingRef.current && now - lastStepRef.current < 1200)) return;
       ceilingRef.current = cap;
@@ -1467,8 +1610,19 @@ export function NetflixPlayer({
         ref={videoRef}
         playsInline
         crossOrigin={API_BASE ? "use-credentials" : "anonymous"}
-        className="absolute inset-0 h-full w-full object-contain"
-        onResize={e => setNativeHeight(e.currentTarget.videoHeight || null)}
+        className="absolute inset-0 h-full w-full object-contain transition-transform duration-200 ease-out"
+        style={
+          videoTransformScale > 1.005
+            ? { transform: `scale(${videoTransformScale.toFixed(4)})`, transformOrigin: "center center" }
+            : undefined
+        }
+        onResize={(e) => {
+          const v = e.currentTarget;
+          setNativeHeight(v.videoHeight || null);
+          if (v.videoWidth > 0 && v.videoHeight > 0) {
+            setNativeSize({ w: v.videoWidth, h: v.videoHeight });
+          }
+        }}
         onPlay={() => {
           setTapToStart(false);
           setPlaying(true);
@@ -1506,6 +1660,9 @@ export function NetflixPlayer({
           const v = e.currentTarget;
           if (v.videoHeight > 0) {
             setNativeHeight(v.videoHeight);
+          }
+          if (v.videoWidth > 0 && v.videoHeight > 0) {
+            setNativeSize({ w: v.videoWidth, h: v.videoHeight });
           }
           if (Number.isFinite(v.duration) && v.duration > 0) {
             setDuration((prev) => (session.duration_secs ? session.duration_secs : Math.max(prev, v.duration)));
@@ -1557,6 +1714,11 @@ export function NetflixPlayer({
         className={`pointer-events-none absolute inset-0 h-full w-full object-contain transition-opacity duration-100 ${
           freezeVisible ? "opacity-100" : "opacity-0"
         }`}
+        style={
+          videoTransformScale > 1.005
+            ? { transform: `scale(${videoTransformScale.toFixed(4)})`, transformOrigin: "center center" }
+            : undefined
+        }
       />
 
       <SubtitleOverlay
@@ -1938,6 +2100,21 @@ export function NetflixPlayer({
             >
               <Subtitles className="h-4 w-4" />
               <span className="hidden lg:inline">Audio &amp; Subs</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={cycleVideoFitMode}
+              aria-label={`Screen Fit: ${videoFitLabel(videoFitMode)}`}
+              title={`Aspect Fit: ${videoFitLabel(videoFitMode)} (tap to switch Smart / Fill / Fit)`}
+              className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-mono-tech text-xs font-semibold transition-colors ${
+                videoFitMode === "fill" || videoTransformScale > 1.01
+                  ? "border-[#E50914]/70 bg-[#E50914]/20 text-white hover:bg-[#E50914]/30"
+                  : "border-white/15 bg-white/5 text-white hover:bg-white/15"
+              }`}
+            >
+              <Scan className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{videoFitLabel(videoFitMode)}</span>
             </button>
 
             <button

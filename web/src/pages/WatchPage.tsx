@@ -313,8 +313,17 @@ export function WatchPage() {
         if (!cancelled) setLoading(false);
       });
 
+    const handlePageHide = () => {
+      if (activeSessionIdRef.current) {
+        api.stopPlayerSession(activeSessionIdRef.current);
+        activeSessionIdRef.current = null;
+      }
+    };
+    window.addEventListener("pagehide", handlePageHide);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("pagehide", handlePageHide);
       routeGenRef.current += 1;
       if (activeSessionIdRef.current) {
         api.stopPlayerSession(activeSessionIdRef.current);

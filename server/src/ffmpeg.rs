@@ -15,7 +15,7 @@ use crate::state::{
     ApiError, AppState, TranscodeAudioTrack, TranscodeSession, TranscodeSubtitleTrack,
 };
 
-const SESSION_IDLE_TIMEOUT_SECS: u64 = 600;
+const SESSION_IDLE_TIMEOUT_SECS: u64 = 120;
 const MAX_CONCURRENT_TRANSCODES: usize = 6;
 const OLD_GEN_CLEANUP_DELAY_SECS: u64 = 10;
 
@@ -813,9 +813,35 @@ pub async fn create_or_restart_session(
     .map_err(|_| ApiError::upstream("Transcoder busy (max concurrent streams reached)"))?
     .map_err(|_| ApiError::internal("Transcoder semaphore closed"))?;
 
-    let old_session = state.transcodes.write().await.remove(&session_id);
-    if let Some(old) = old_session {
+    // Replace both same-session restarts and abandoned duplicate sessions from the
+    // same user on the same source URL (e.g. mobile tab refresh / double launch)
+    // so FFmpeg encoders never pile up and pin all server CPUs.
+    let stale_sessions: Vec<Arc<TranscodeSession>> = {
+        let mut map = state.transcodes.write().await;
+        let mut evicted = Vec::new();
+        if let Some(old) = map.remove(&session_id) {
+            evicted.push(old);
+        }
+        let dup_ids: Vec<String> = map
+            .iter()
+            .filter(|(id, sess)| {
+                *id != &session_id && sess.owner == owner && sess.source_url == source_url
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for dup_id in dup_ids {
+            if let Some(dup) = map.remove(&dup_id) {
+                evicted.push(dup);
+            }
+        }
+        evicted
+    };
+    for old in stale_sessions {
         kill_session_and_wait(&old).await;
+        let dir = old.work_dir.clone();
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        });
     }
 
     let work_dir = state.paths.cache_dir.join("hls_sessions").join(&session_id);
@@ -1463,7 +1489,7 @@ async fn spawn_hls_ffmpeg(
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| {
                     if active_rungs.len() >= 3 {
-                        "superfast".to_string()
+                        "ultrafast".to_string()
                     } else {
                         "veryfast".to_string()
                     }
