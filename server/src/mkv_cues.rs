@@ -7,6 +7,8 @@ const ID_SEEK_ID: u32 = 0x53AB;
 const ID_SEEK_POSITION: u32 = 0x53AC;
 const ID_INFO: u32 = 0x1549_A966;
 const ID_TIMECODE_SCALE: u32 = 0x002A_D7B1;
+const ID_TRACKS: u32 = 0x1654_AE6B;
+const ID_CLUSTER: u32 = 0x1F43_B675;
 const ID_CUES: u32 = 0x1C53_BB6B;
 const ID_CUE_POINT: u32 = 0xBB;
 const ID_CUE_TIME: u32 = 0xB3;
@@ -56,12 +58,13 @@ fn read_vint(buf: &[u8], pos: usize, strip_marker: bool) -> Option<(u64, usize)>
     if len > 8 || pos + len > buf.len() {
         return None;
     }
+    let mask = if len == 8 { 0 } else { 0xFFu8 >> len };
     let mut val = if strip_marker {
-        (first & (0xFFu8 >> len)) as u64
+        (first & mask) as u64
     } else {
         first as u64
     };
-    let mut all_ones = strip_marker && (first & (0xFFu8 >> len)) == (0xFFu8 >> len);
+    let mut all_ones = strip_marker && (first & mask) == mask;
     for &b in &buf[pos + 1..pos + len] {
         val = (val << 8) | b as u64;
         if b != 0xFF {
@@ -157,6 +160,85 @@ pub fn parse_mkv_header(head: &[u8]) -> Option<MkvHeaderMeta> {
         timecode_scale_ns,
         cues_abs_offset: cues_rel_offset.and_then(|rel| (seg_data_off as u64).checked_add(rel)),
     })
+}
+
+/// Build a minimal valid Matroska stream prefix (`EBML` + unknown-size `Segment` + `Info` + `Tracks`)
+/// from the opening bytes of an MKV file so a single `Cluster` chunk can be piped to FFmpeg locally
+/// without downloading fonts/attachments or triggering remote seeks.
+pub fn build_mkv_stream_prefix(head: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut ebml_slice: Option<&[u8]> = None;
+    let mut seg_data_off: Option<usize> = None;
+    while pos < head.len() {
+        let (id, id_len) = read_vint(head, pos, false)?;
+        let (size, sz_len) = read_vint(head, pos + id_len, true)?;
+        let payload_start = pos + id_len + sz_len;
+        if id as u32 == ID_SEGMENT {
+            seg_data_off = Some(payload_start);
+            break;
+        }
+        if size == UNKNOWN_SIZE {
+            return None;
+        }
+        let next = payload_start.checked_add(size as usize)?;
+        if next > head.len() {
+            return None;
+        }
+        if ebml_slice.is_none() {
+            ebml_slice = Some(&head[pos..next]);
+        }
+        pos = next;
+    }
+
+    let ebml = ebml_slice?;
+    let mut out = Vec::with_capacity(64 * 1024);
+    out.extend_from_slice(ebml);
+    out.extend_from_slice(&ID_SEGMENT.to_be_bytes());
+    out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+    let mut cur = seg_data_off?;
+    let mut saw_info = false;
+    let mut saw_tracks = false;
+    while cur < head.len() {
+        let Some((id, id_len)) = read_vint(head, cur, false) else {
+            break;
+        };
+        let Some((size, sz_len)) = read_vint(head, cur + id_len, true) else {
+            break;
+        };
+        if id as u32 == ID_CLUSTER || id as u32 == ID_CUES {
+            break;
+        }
+        let payload_start = cur + id_len + sz_len;
+        if size == UNKNOWN_SIZE {
+            break;
+        }
+        let Some(payload_end) = payload_start.checked_add(size as usize) else {
+            break;
+        };
+        if payload_end > head.len() {
+            break;
+        }
+        match id as u32 {
+            ID_INFO => {
+                out.extend_from_slice(&head[cur..payload_end]);
+                saw_info = true;
+            }
+            ID_TRACKS => {
+                out.extend_from_slice(&head[cur..payload_end]);
+                saw_tracks = true;
+            }
+            _ => {
+                // Skip SeekHead, Attachments (fonts), Void, Chapters, Tags to keep prefix tiny.
+            }
+        }
+        cur = payload_end;
+        if saw_info && saw_tracks {
+            break;
+        }
+    }
+
+    (saw_info && saw_tracks).then_some(out)
 }
 
 fn parse_seek_head_for_cues(buf: &[u8]) -> Option<u64> {
@@ -393,5 +475,35 @@ mod tests {
             idx.lookup_offset(12_500),
             Some((10_000, meta.segment_data_offset + 5_000))
         );
+    }
+
+    #[test]
+    fn builds_minimal_mkv_stream_prefix_skipping_seekhead_and_attachments() {
+        let ebml_hdr = elem(&[0x1A, 0x45, 0xDF, 0xA3], &[0x42, 0x86, 0x81, 0x01]);
+        let seek_head = elem(&[0x11, 0x4D, 0x9B, 0x74], &[0xAA, 0xBB]);
+        let info = elem(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()),
+        );
+        let attachments = elem(&[0x19, 0x41, 0xA4, 0x69], &[0x42; 32]);
+        let tracks = elem(&[0x16, 0x54, 0xAE, 0x6B], &[0xAE, 0x81, 0x01]);
+        let cluster = elem(&[0x1F, 0x43, 0xB6, 0x75], &[0xE7, 0x81, 0x00]);
+
+        let seg_payload = [seek_head, info.clone(), attachments, tracks.clone(), cluster].concat();
+        let segment = elem(&[0x18, 0x53, 0x80, 0x67], &seg_payload);
+        let file = [ebml_hdr.clone(), segment].concat();
+
+        let prefix = build_mkv_stream_prefix(&file).expect("valid prefix");
+        assert!(prefix.starts_with(&ebml_hdr));
+        assert!(prefix.windows(4).any(|w| w == [0x15, 0x49, 0xA9, 0x66]));
+        assert!(prefix.windows(4).any(|w| w == [0x16, 0x54, 0xAE, 0x6B]));
+        // SeekHead, Attachments, and Cluster must be omitted.
+        assert!(!prefix.windows(4).any(|w| w == [0x11, 0x4D, 0x9B, 0x74]));
+        assert!(!prefix.windows(4).any(|w| w == [0x19, 0x41, 0xA4, 0x69]));
+        assert!(!prefix.windows(4).any(|w| w == [0x1F, 0x43, 0xB6, 0x75]));
+        // Segment size is rewritten to 8-byte unknown size.
+        let seg_hdr = &prefix[ebml_hdr.len()..ebml_hdr.len() + 12];
+        assert_eq!(&seg_hdr[0..4], &ID_SEGMENT.to_be_bytes());
+        assert_eq!(&seg_hdr[4..12], &[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
     }
 }

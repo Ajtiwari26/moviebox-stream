@@ -23,7 +23,7 @@ use crate::cache::CacheLayer;
 use crate::host_broker::{
     FetchPriority, HostBroker, HostKey, HostPolicy, is_concurrency_limit_body,
 };
-use crate::mkv_cues::{MkvCuesIndex, parse_cues, parse_mkv_header};
+use crate::mkv_cues::{MkvCuesIndex, build_mkv_stream_prefix, parse_cues, parse_mkv_header};
 use crate::state::ApiError;
 
 pub const DEFAULT_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
@@ -272,6 +272,7 @@ struct ReservoirCore {
     demand_block: Mutex<Option<u64>>,
     cues: Mutex<Option<MkvCuesIndex>>,
     cues_attempted: AtomicBool,
+    mkv_prefix: Mutex<Option<Bytes>>,
     fatal_error: Mutex<Option<String>>,
     cancelled: AtomicBool,
     work_notify: Notify,
@@ -866,6 +867,231 @@ impl ReservoirHandle {
     pub fn has_cues(&self) -> bool {
         self.core.cues.lock().ok().is_some_and(|c| c.is_some())
     }
+
+    pub fn block_size(&self) -> u64 {
+        self.core.block_size
+    }
+
+    pub fn cues_snapshot(&self) -> Option<MkvCuesIndex> {
+        self.core.cues.lock().ok().and_then(|c| c.clone())
+    }
+
+    /// True when playback has healthy headroom (no active seek demand, no recent host
+    /// throttles, no queued waiters, and >=4 MiB ahead buffered or host idle).
+    pub fn has_playback_headroom(&self) -> bool {
+        if self.core.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .core
+            .demand_block
+            .lock()
+            .ok()
+            .is_some_and(|d| d.is_some())
+        {
+            return false;
+        }
+        if self.core.broker.get().recent_throttles(&self.host_key) > 0 {
+            return false;
+        }
+        let stats = self.core.broker.get().stats(&self.host_key);
+        if stats.waiter_count > 0 {
+            return false;
+        }
+        if stats.active_count == 0 {
+            return true;
+        }
+        let cursor = self.core.cursor_block.load(Ordering::Acquire);
+        let target_ahead = (4 * 1024 * 1024u64).div_ceil(self.core.block_size.max(1));
+        let ahead = self
+            .core
+            .blocks
+            .lock()
+            .ok()
+            .map(|b| {
+                (cursor..cursor.saturating_add(target_ahead))
+                    .filter(|i| b.contains_key(i))
+                    .count() as u64
+            })
+            .unwrap_or(0);
+        ahead >= target_ahead
+    }
+
+    /// Read bytes strictly from RAM or Tier-2 SSD cache (zero network I/O).
+    pub async fn read_cached_range(&self, offset: u64, len: usize) -> Option<Bytes> {
+        if len == 0 || offset >= self.total_size {
+            return None;
+        }
+        let end = offset.saturating_add(len as u64).min(self.total_size);
+        let first_blk = offset / self.core.block_size;
+        let last_blk = (end - 1) / self.core.block_size;
+        let mut out = BytesMut::with_capacity((end - offset) as usize);
+
+        for idx in first_blk..=last_blk {
+            let cached = self
+                .core
+                .blocks
+                .lock()
+                .ok()
+                .and_then(|b| b.get(&idx).cloned());
+            let blk_bytes = if let Some(b) = cached {
+                b
+            } else {
+                let disk_path = self.core.try_disk_hit(idx)?;
+                let raw = tokio::fs::read(&disk_path).await.ok()?;
+                let (s, e) = self.core.block_range(idx);
+                if raw.len() != (e - s + 1) as usize {
+                    return None;
+                }
+                Bytes::from(raw)
+            };
+
+            let (blk_start, _) = self.core.block_range(idx);
+            let slice_start = offset.saturating_sub(blk_start) as usize;
+            let slice_end = (end.saturating_sub(blk_start) as usize).min(blk_bytes.len());
+            if slice_start >= slice_end {
+                return None;
+            }
+            out.extend_from_slice(&blk_bytes[slice_start..slice_end]);
+        }
+
+        Some(out.freeze())
+    }
+
+    /// Return the cached minimal Matroska stream prefix (`EBML` + unknown-size `Segment` +
+    /// `Info` + `Tracks`), built lazily from pinned block 0 (plus block 1 when needed).
+    pub async fn mkv_stream_prefix(&self) -> Option<Bytes> {
+        if let Ok(guard) = self.core.mkv_prefix.lock()
+            && let Some(ref p) = *guard
+        {
+            return Some(p.clone());
+        }
+        let b0 = self
+            .read_cached_range(0, self.core.block_size.min(self.total_size) as usize)
+            .await?;
+        let prefix = if let Some(p) = build_mkv_stream_prefix(&b0) {
+            Some(Bytes::from(p))
+        } else if self.total_size > self.core.block_size {
+            let second_len = self
+                .core
+                .block_size
+                .min(self.total_size - self.core.block_size) as usize;
+            if let Some(b1) = self.read_cached_range(self.core.block_size, second_len).await {
+                let mut combined = Vec::with_capacity(b0.len() + b1.len());
+                combined.extend_from_slice(&b0);
+                combined.extend_from_slice(&b1);
+                build_mkv_stream_prefix(&combined).map(Bytes::from)
+            } else {
+                None
+            }
+        } else {
+            None
+        }?;
+        if let Ok(mut guard) = self.core.mkv_prefix.lock() {
+            *guard = Some(prefix.clone());
+        }
+        Some(prefix)
+    }
+
+    /// Fetch a byte slice for thumbnail keyframe decoding. Checks RAM/SSD cache first
+    /// (zero network cost), otherwise issues a preemptible `FetchPriority::Thumbs` Range GET.
+    pub async fn fetch_thumbnail_chunk(&self, offset: u64, len: usize) -> Result<Bytes, String> {
+        if let Some(cached) = self.read_cached_range(offset, len).await {
+            return Ok(cached);
+        }
+        if offset >= self.total_size || len == 0 {
+            return Err("Thumbnail range out of bounds".to_string());
+        }
+        let end = offset
+            .saturating_add(len as u64)
+            .min(self.total_size)
+            .saturating_sub(1);
+        let expected_len = (end - offset + 1) as usize;
+
+        let lease = self
+            .core
+            .broker
+            .get()
+            .acquire(&self.host_key, FetchPriority::Thumbs, Duration::from_secs(10))
+            .await?;
+
+        let mut req = self
+            .core
+            .http
+            .get(&self.core.url)
+            .header(header::RANGE, format!("bytes={offset}-{end}"));
+        for (k, v) in &self.core.headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                req = req.header(name, val);
+            }
+        }
+
+        let started = Instant::now();
+        let resp = tokio::select! {
+            _ = lease.cancel.cancelled() => {
+                return Err("preempted by active playback".to_string());
+            }
+            res = tokio::time::timeout(Duration::from_secs(8), req.send()) => {
+                match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => return Err(format!("thumb range request error: {e}")),
+                    Err(_) => return Err("thumb range request timed out".to_string()),
+                }
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || status == StatusCode::FORBIDDEN
+        {
+            let body = tokio::time::timeout(Duration::from_secs(2), resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let snippet: String = body.chars().take(240).collect();
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || is_concurrency_limit_body(&body)
+            {
+                lease.record_throttle(status.as_u16(), &snippet);
+            }
+            return Err(format!("thumb range rejected with HTTP {status}"));
+        }
+        if status != StatusCode::PARTIAL_CONTENT && !(status == StatusCode::OK && offset == 0) {
+            return Err(format!("unexpected thumb range HTTP {status}"));
+        }
+
+        let mut buf = BytesMut::with_capacity(expected_len);
+        let mut stream = resp.bytes_stream();
+        loop {
+            let next_item = tokio::select! {
+                _ = lease.cancel.cancelled() => {
+                    return Err("preempted by active playback".to_string());
+                }
+                item = tokio::time::timeout(Duration::from_secs(8), stream.next()) => {
+                    match item {
+                        Ok(Some(v)) => v,
+                        Ok(None) => break,
+                        Err(_) => return Err("thumb range stream stalled".to_string()),
+                    }
+                }
+            };
+            let chunk = next_item.map_err(|e| format!("thumb range stream error: {e}"))?;
+            buf.extend_from_slice(&chunk);
+            if buf.len() >= expected_len {
+                buf.truncate(expected_len);
+                break;
+            }
+        }
+        if buf.is_empty() {
+            return Err("empty thumb range body".to_string());
+        }
+        lease.record_success(buf.len() as u64, started.elapsed());
+        Ok(buf.freeze())
+    }
 }
 
 impl Drop for ReservoirHandle {
@@ -1161,6 +1387,7 @@ async fn attach_reservoir_internal(
         demand_block: Mutex::new(None),
         cues: Mutex::new(cached_cues),
         cues_attempted: AtomicBool::new(false),
+        mkv_prefix: Mutex::new(None),
         fatal_error: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         work_notify: Notify::new(),

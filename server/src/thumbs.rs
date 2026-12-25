@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -25,6 +25,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::ffmpeg::{active_generation, active_hls_dir, apply_input_headers};
+use crate::reservoir::ReservoirHandle;
 use crate::security::is_safe_filename;
 use crate::state::{ApiError, AppState, ThumbEvent, ThumbJob, ThumbSource};
 
@@ -43,13 +44,23 @@ const SHEET_H: u32 = THUMB_H * TILE_ROWS as u32;
 const SPRITE_JPEG_QUALITY: u8 = 80;
 
 const HLS_HARVEST_POLL_MS: u64 = 1500;
+const HLS_HARVEST_ACTIVE_POLL_MS: u64 = 250;
 const HLS_HARVEST_MAX_IDLE_POLLS: usize = 20;
 const HLS_HARVEST_MAX_DURATION_SECS: u64 = 120 * 60;
 const HLS_HARVEST_SAMPLE_STRIDE: usize = 2;
-const HLS_HARVEST_BATCH_NOTIFY: usize = 2;
+const THUMB_FLUSH_BATCH_TILES: usize = 4;
+const THUMB_FLUSH_MAX_INTERVAL: Duration = Duration::from_secs(2);
 
-const REMOTE_COARSE_MAX_TILES: usize = 16;
-const REMOTE_COARSE_MAX_CONSECUTIVE_FAILURES: usize = 3;
+const RESERVOIR_THUMB_MAX_TILES: usize = 300;
+const RESERVOIR_PASS1_TILES: usize = 24;
+const RESERVOIR_PASS2_TILES: usize = 80;
+const RESERVOIR_KEYFRAME_FETCH_BYTES: usize = 384 * 1024;
+const RESERVOIR_KEYFRAME_RETRY_BYTES: usize = 1024 * 1024;
+const RESERVOIR_COVER_DEDUP_SECS: f64 = 2.0;
+const RESERVOIR_MAX_CONSECUTIVE_FAILURES: usize = 6;
+
+const REMOTE_COARSE_MAX_TILES: usize = 96;
+const REMOTE_COARSE_MAX_CONSECUTIVE_FAILURES: usize = 4;
 const MAX_THUMB_ENTRIES: usize = 64;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -88,7 +99,7 @@ pub fn is_remote_preview_blocked(source_url: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ThumbJobSpec {
     pub job_id: String,
     pub source_url: String,
@@ -97,6 +108,7 @@ pub struct ThumbJobSpec {
     pub hls_dir: Option<PathBuf>,
     pub start_offset_secs: f64,
     pub duration_secs: Option<f64>,
+    pub reservoir: Option<Weak<ReservoirHandle>>,
 }
 
 struct ActiveThumbRun {
@@ -495,7 +507,14 @@ async fn start_thumbs_handler(
         .read()
         .await
         .get(&req.job_id)
-        .map(|s| (s.source_url.clone(), s.headers.clone(), s.is_local_file))
+        .map(|s| {
+            (
+                s.source_url.clone(),
+                s.headers.clone(),
+                s.is_local_file,
+                s.reservoir.clone(),
+            )
+        })
         .ok_or_else(|| ApiError::not_found("Unknown thumbnail preview source"))?;
 
     let vtt_url = start_progressive_thumb_job(
@@ -508,6 +527,7 @@ async fn start_thumbs_handler(
             hls_dir: None,
             start_offset_secs: 0.0,
             duration_secs: Some(req.duration_secs),
+            reservoir: source.3,
         },
     );
 
@@ -536,6 +556,7 @@ pub async fn register_thumb_source(
     source_url: String,
     headers: Vec<(String, String)>,
     is_local_file: bool,
+    reservoir: Option<Weak<ReservoirHandle>>,
 ) {
     let evicted = if let Ok(mut order) = THUMB_SOURCE_ORDER.lock() {
         order.retain(|k| k != job_id);
@@ -561,6 +582,7 @@ pub async fn register_thumb_source(
             source_url,
             headers,
             is_local_file,
+            reservoir,
         },
     );
 }
@@ -672,6 +694,7 @@ pub fn start_progressive_thumb_job(state: Arc<AppState>, spec: ThumbJobSpec) -> 
     let vtt_path = dir.join("thumbnails.vtt");
     let expected_vtt_url = format!("/api/thumbs/{}/thumbnails.vtt", spec.job_id);
 
+    let mut immediate_vtt_url: Option<String> = None;
     if vtt_path.exists() {
         let prev_complete = state
             .thumb_jobs
@@ -682,20 +705,23 @@ pub fn start_progressive_thumb_job(state: Arc<AppState>, spec: ThumbJobSpec) -> 
                     .and_then(|j| j.status.lock().ok().and_then(|s| s.complete))
             })
             .unwrap_or(false);
-        if prev_complete || (spec.is_local_file && spec.hls_dir.is_none()) {
-            let (cue_count, parsed_covered) = parse_existing_vtt_summary(&vtt_path);
-            let ready = ThumbEvent {
-                job_id: spec.job_id.clone(),
-                status: "ready".to_string(),
-                ready_sprites: count_sprites(&dir),
-                vtt_url: Some(expected_vtt_url.clone()),
-                error: None,
-                tile_count: (cue_count > 0).then_some(cue_count),
-                covered_until: parsed_covered.or(spec.duration_secs),
-                complete: Some(true),
-            };
-            let _ = state.thumb_tx.send(ready);
-            return Some(expected_vtt_url);
+        let (cue_count, parsed_covered) = parse_existing_vtt_summary(&vtt_path);
+        let disk_already_full = cue_count >= RESERVOIR_THUMB_MAX_TILES
+            || (prev_complete && spec.hls_dir.is_none());
+        let ready = ThumbEvent {
+            job_id: spec.job_id.clone(),
+            status: "ready".to_string(),
+            ready_sprites: count_sprites(&dir),
+            vtt_url: Some(expected_vtt_url.clone()),
+            error: None,
+            tile_count: (cue_count > 0).then_some(cue_count),
+            covered_until: parsed_covered.or(spec.duration_secs),
+            complete: Some(disk_already_full || (spec.is_local_file && spec.hls_dir.is_none())),
+        };
+        let _ = state.thumb_tx.send(ready);
+        immediate_vtt_url = Some(expected_vtt_url);
+        if disk_already_full || (spec.is_local_file && spec.hls_dir.is_none()) {
+            return immediate_vtt_url;
         }
     }
 
@@ -703,10 +729,12 @@ pub fn start_progressive_thumb_job(state: Arc<AppState>, spec: ThumbJobSpec) -> 
         && spec.hls_dir.is_none()
         && !spec.duration_secs.is_some_and(|d| d.is_finite() && d > 10.0)
     {
-        return None;
+        return immediate_vtt_url;
     }
 
     let state_clone = Arc::clone(&state);
+    let has_immediate_vtt = immediate_vtt_url.is_some();
+    let initial_vtt_url = immediate_vtt_url.clone();
     tokio::spawn(async move {
         let run_id = THUMB_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let existing_status = state_clone
@@ -731,9 +759,17 @@ pub fn start_progressive_thumb_job(state: Arc<AppState>, spec: ThumbJobSpec) -> 
 
         let initial_event = ThumbEvent {
             job_id: spec.job_id.clone(),
-            status: "generating".to_string(),
-            ready_sprites: 0,
-            vtt_url: None,
+            status: if has_immediate_vtt {
+                "ready".to_string()
+            } else {
+                "generating".to_string()
+            },
+            ready_sprites: if has_immediate_vtt {
+                count_sprites(&dir)
+            } else {
+                0
+            },
+            vtt_url: initial_vtt_url,
             error: None,
             tile_count: Some(0),
             covered_until: None,
@@ -745,7 +781,9 @@ pub fn start_progressive_thumb_job(state: Arc<AppState>, spec: ThumbJobSpec) -> 
             status: Mutex::new(initial_event.clone()),
         });
         insert_thumb_job_bounded(&state_clone, spec.job_id.clone(), Arc::clone(&job)).await;
-        emit_thumb_event(&state_clone, &job, initial_event);
+        if !has_immediate_vtt {
+            emit_thumb_event(&state_clone, &job, initial_event);
+        }
 
         if spec.is_local_file && spec.hls_dir.is_none() {
             let res = generate_sprites_and_vtt(
@@ -789,7 +827,7 @@ pub fn start_progressive_thumb_job(state: Arc<AppState>, spec: ThumbJobSpec) -> 
         }
     });
 
-    None
+    immediate_vtt_url
 }
 
 async fn flush_packer_blocking(
@@ -943,11 +981,35 @@ async fn harvest_hls_segments(
     let mut current_offset = initial_start_offset;
     let mut idle_polls = 0usize;
     let mut unnotified_tiles = 0usize;
+    let mut last_flush = Instant::now();
     let mut ever_saw_transcode = false;
     let mut saw_endlist = false;
 
+    let reservoir_weak = spec.reservoir.clone();
+    let mut reservoir_plan: Option<VecDeque<(f64, f64, f64)>> = None;
+    let mut reservoir_prefix: Option<bytes::Bytes> = None;
+    let mut reservoir_cues: Option<crate::mkv_cues::MkvCuesIndex> = None;
+    let mut reservoir_unavailable = reservoir_weak.is_none();
+    let mut reservoir_aborted = false;
+    let mut reservoir_failures = 0usize;
+    let mut reservoir_throttles = 0usize;
+    let mut reservoir_retry_after: Option<Instant> = None;
+    let mut attempted_kfs: HashSet<u32> = HashSet::new();
+    let mut retried_kfs: HashSet<u32> = HashSet::new();
+    struct SamplerErr {
+        seek_ts: f64,
+        cue_start: f64,
+        cue_end: f64,
+        kf_ms: u32,
+        transient: bool,
+        err: String,
+    }
+    type SamplerOutcome = Result<(f64, f64, Vec<u8>), SamplerErr>;
+    let mut sampler_tasks: tokio::task::JoinSet<SamplerOutcome> = tokio::task::JoinSet::new();
+
     loop {
         if !is_run_current(&dir, run_id) || started.elapsed() >= max_duration {
+            sampler_tasks.abort_all();
             break;
         }
 
@@ -968,6 +1030,68 @@ async fn harvest_hls_segments(
         }
 
         let mut made_progress = false;
+
+        // 1. Drain completed background MKV keyframe reservoir tasks (zero file races).
+        while let Some(joined) = sampler_tasks.try_join_next() {
+            match joined {
+                Ok(Ok((actual_ts, cue_end, jpeg))) => {
+                    reservoir_failures = 0;
+                    let cue_start = if actual_ts <= 1.0 { 0.0 } else { actual_ts };
+                    let (updated, add_res) =
+                        add_tile_blocking(packer, jpeg, cue_start, cue_end).await;
+                    packer = updated;
+                    if packer.job_id.is_empty() {
+                        break;
+                    }
+                    if matches!(add_res, Ok(true)) {
+                        made_progress = true;
+                        idle_polls = 0;
+                        unnotified_tiles += 1;
+                    }
+                }
+                Ok(Err(SamplerErr {
+                    seek_ts,
+                    cue_start,
+                    cue_end,
+                    kf_ms,
+                    transient,
+                    err,
+                })) => {
+                    if transient {
+                        reservoir_throttles += 1;
+                        if retried_kfs.insert(kf_ms) {
+                            if let Some(plan) = reservoir_plan.as_mut() {
+                                plan.push_back((seek_ts, cue_start, cue_end));
+                            }
+                            attempted_kfs.remove(&kf_ms);
+                        }
+                        if err.contains("429") || err.contains("403") {
+                            reservoir_retry_after =
+                                Some(Instant::now() + Duration::from_secs(3));
+                        }
+                        if reservoir_throttles >= 24 {
+                            log::info!(
+                                "Thumbnail reservoir paused after {reservoir_throttles} transient host limits ({err})"
+                            );
+                            reservoir_aborted = true;
+                        }
+                    } else {
+                        reservoir_failures += 1;
+                        if reservoir_failures >= RESERVOIR_MAX_CONSECUTIVE_FAILURES {
+                            log::info!(
+                                "Thumbnail reservoir stopped after {reservoir_failures} errors ({err})"
+                            );
+                            reservoir_aborted = true;
+                        }
+                    }
+                }
+                Err(_) => {
+                    reservoir_failures += 1;
+                }
+            }
+        }
+
+        // 2. Harvest any newly completed local HLS segments around the active playhead (0 network).
         if let Ok(master) = tokio::fs::read_to_string(current_hls_dir.join("master.m3u8")).await
             && let Some(video_pl_name) = parse_video_playlist_from_master(&master)
             && let Ok(playlist) = tokio::fs::read_to_string(current_hls_dir.join(video_pl_name)).await
@@ -992,6 +1116,7 @@ async fn harvest_hls_segments(
                     };
                     for (seg_idx, seg) in segments.iter().enumerate() {
                         if !is_run_current(&dir, run_id) {
+                            sampler_tasks.abort_all();
                             return;
                         }
                         if !seg_idx.is_multiple_of(HLS_HARVEST_SAMPLE_STRIDE) {
@@ -1039,6 +1164,7 @@ async fn harvest_hls_segments(
                                     break;
                                 }
                                 if !is_run_current(&dir, run_id) {
+                                    sampler_tasks.abort_all();
                                     return;
                                 }
 
@@ -1062,30 +1188,6 @@ async fn harvest_hls_segments(
                                     made_progress = true;
                                     idle_polls = 0;
                                     unnotified_tiles += 1;
-                                    if !has_emitted_first
-                                        || unnotified_tiles >= HLS_HARVEST_BATCH_NOTIFY
-                                    {
-                                        let (updated, flush_res) = flush_packer_blocking(
-                                            packer,
-                                            run_id,
-                                            Arc::clone(&flush_lock),
-                                        )
-                                        .await;
-                                        packer = updated;
-                                        if let Ok(Some((sprites, tiles, covered))) = flush_res {
-                                            emit_progressive_ready(
-                                                &state,
-                                                &job,
-                                                &spec.job_id,
-                                                sprites,
-                                                tiles,
-                                                covered,
-                                                false,
-                                            );
-                                            has_emitted_first = true;
-                                            unnotified_tiles = 0;
-                                        }
-                                    }
                                 }
                             }
                             Err(_) => {
@@ -1097,16 +1199,183 @@ async fn harvest_hls_segments(
             }
         }
 
-        if packer.job_id.is_empty() || saw_endlist || session_gone {
+        // 3. Schedule interlaced MKV keyframe Range fetches from Reservoir v2 (SSD cache first,
+        //    then idle-headroom HostBroker::Thumbs leases preempted instantly by playback).
+        if !session_gone
+            && !reservoir_unavailable
+            && !reservoir_aborted
+            && packer.tile_count() < RESERVOIR_THUMB_MAX_TILES
+            && let Some(res) = reservoir_weak.as_ref().and_then(|w| w.upgrade())
+        {
+            if reservoir_plan.is_none() {
+                if let (Some(cues), Some(prefix)) =
+                    (res.cues_snapshot(), res.mkv_stream_prefix().await)
+                {
+                    let total_dur = spec
+                        .duration_secs
+                        .filter(|d| d.is_finite() && *d > 10.0)
+                        .or_else(|| {
+                            cues.points
+                                .last()
+                                .map(|&(ms, _)| ms as f64 / 1000.0)
+                                .filter(|d| *d > 10.0)
+                        });
+                    if let Some(dur) = total_dur {
+                        let samples = compute_interlaced_timestamps(dur, RESERVOIR_THUMB_MAX_TILES);
+                        log::info!(
+                            "Thumbnail reservoir armed media={} dur={dur:.0}s plan={} cues={} host={}",
+                            res.media_id,
+                            samples.len(),
+                            cues.points.len(),
+                            res.host_key.0
+                        );
+                        reservoir_cues = Some(cues);
+                        reservoir_prefix = Some(prefix);
+                        reservoir_plan = Some(VecDeque::from(samples));
+                    } else {
+                        reservoir_unavailable = true;
+                    }
+                } else if started.elapsed() >= Duration::from_secs(45) {
+                    reservoir_unavailable = true;
+                }
+            }
+
+            if let (Some(plan), Some(cues), Some(prefix)) = (
+                reservoir_plan.as_mut(),
+                reservoir_cues.as_ref(),
+                reservoir_prefix.as_ref(),
+            ) {
+                let cooling_down = reservoir_retry_after.is_some_and(|t| Instant::now() < t);
+                let max_parallel = if res.host_key.is_pixeldrain() { 1 } else { 2 };
+                while !cooling_down
+                    && sampler_tasks.len() < max_parallel
+                    && !plan.is_empty()
+                    && packer.tile_count() + sampler_tasks.len() < RESERVOIR_THUMB_MAX_TILES
+                {
+                    let Some((seek_ts, cue_start, cue_end)) = plan.pop_front() else {
+                        break;
+                    };
+                    if is_timestamp_covered(&packer.cues, seek_ts, RESERVOIR_COVER_DEDUP_SECS) {
+                        continue;
+                    }
+                    let target_ms = (seek_ts.max(0.0) * 1000.0) as u32;
+                    let Some((kf_ms, byte_off)) = cues.lookup_offset(target_ms) else {
+                        continue;
+                    };
+                    let kf_secs = kf_ms as f64 / 1000.0;
+                    if is_timestamp_covered(&packer.cues, kf_secs, 1.0)
+                        || !attempted_kfs.insert(kf_ms)
+                    {
+                        continue;
+                    }
+
+                    let is_cached = res
+                        .read_cached_range(byte_off, RESERVOIR_KEYFRAME_FETCH_BYTES)
+                        .await
+                        .is_some();
+                    if !is_cached && !res.has_playback_headroom() {
+                        attempted_kfs.remove(&kf_ms);
+                        plan.push_front((seek_ts, cue_start, cue_end));
+                        break;
+                    }
+
+                    let res_clone = Arc::clone(&res);
+                    let prefix_clone = prefix.clone();
+                    let dir_clone = dir.clone();
+                    sampler_tasks.spawn(async move {
+                        let tmp_out = make_temp_file_in_dir(&dir_clone, "res_tile", "jpg");
+                        let opts = FrameExtractOpts {
+                            persist: false,
+                            target_w: THUMB_W,
+                            target_h: THUMB_H,
+                            pad_to_exact: true,
+                        };
+                        match extract_mkv_keyframe_jpeg(
+                            &res_clone,
+                            &prefix_clone,
+                            byte_off,
+                            &tmp_out,
+                            &opts,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(jpeg) => Ok((kf_secs, cue_end, jpeg)),
+                            Err(err) => {
+                                let transient = is_transient_thumb_err(&err);
+                                Err(SamplerErr {
+                                    seek_ts,
+                                    cue_start,
+                                    cue_end,
+                                    kf_ms,
+                                    transient,
+                                    err,
+                                })
+                            }
+                        }
+                    });
+                }
+            }
+        } else if reservoir_weak.as_ref().is_some_and(|w| w.upgrade().is_none()) {
+            reservoir_unavailable = true;
+        }
+
+        // 4. Batched progressive flush (tile 1 immediately, then every 4 tiles or 2s).
+        let should_flush = (!has_emitted_first && unnotified_tiles >= 1)
+            || unnotified_tiles >= THUMB_FLUSH_BATCH_TILES
+            || (unnotified_tiles > 0 && last_flush.elapsed() >= THUMB_FLUSH_MAX_INTERVAL);
+        if should_flush {
+            let (updated, flush_res) =
+                flush_packer_blocking(packer, run_id, Arc::clone(&flush_lock)).await;
+            packer = updated;
+            last_flush = Instant::now();
+            if let Ok(Some((sprites, tiles, covered))) = flush_res {
+                emit_progressive_ready(
+                    &state,
+                    &job,
+                    &spec.job_id,
+                    sprites,
+                    tiles,
+                    covered,
+                    false,
+                );
+                has_emitted_first = true;
+                unnotified_tiles = 0;
+            }
+        }
+
+        let plan_done = reservoir_unavailable
+            || reservoir_aborted
+            || packer.tile_count() >= RESERVOIR_THUMB_MAX_TILES
+            || reservoir_plan.as_ref().is_some_and(VecDeque::is_empty);
+        let waiting_for_cues = !reservoir_unavailable
+            && !reservoir_aborted
+            && reservoir_plan.is_none()
+            && started.elapsed() < Duration::from_secs(45);
+
+        if packer.job_id.is_empty() || session_gone {
+            sampler_tasks.abort_all();
             break;
         }
-        if !made_progress {
+        if plan_done && sampler_tasks.is_empty() && saw_endlist {
+            break;
+        }
+        if !made_progress && sampler_tasks.is_empty() && !waiting_for_cues {
             idle_polls += 1;
-            if idle_polls >= HLS_HARVEST_MAX_IDLE_POLLS {
+            if plan_done && idle_polls >= HLS_HARVEST_MAX_IDLE_POLLS {
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(HLS_HARVEST_POLL_MS)).await;
+        let poll_ms = if !sampler_tasks.is_empty()
+            || reservoir_plan
+                .as_ref()
+                .is_some_and(|p| !p.is_empty() && !reservoir_aborted)
+        {
+            HLS_HARVEST_ACTIVE_POLL_MS
+        } else {
+            HLS_HARVEST_POLL_MS
+        };
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
     }
 
     if !is_run_current(&dir, run_id) || packer.job_id.is_empty() {
@@ -1114,12 +1383,18 @@ async fn harvest_hls_segments(
     }
 
     if packer.tile_count() > 0 {
-        let complete = is_hls_coverage_complete(
-            saw_endlist,
-            initial_start_offset,
-            spec.duration_secs,
-            packer.covered_until(),
-        );
+        let reservoir_completed = reservoir_plan
+            .as_ref()
+            .is_some_and(VecDeque::is_empty)
+            && !reservoir_aborted;
+        let complete = reservoir_completed
+            || packer.tile_count() >= RESERVOIR_THUMB_MAX_TILES
+            || is_hls_coverage_complete(
+                saw_endlist,
+                initial_start_offset,
+                spec.duration_secs,
+                packer.covered_until(),
+            );
         if packer.is_dirty() || !has_emitted_first {
             let (updated, flush_res) =
                 flush_packer_blocking(packer, run_id, Arc::clone(&flush_lock)).await;
@@ -1164,43 +1439,69 @@ async fn harvest_hls_segments(
     }
 }
 
-fn compute_remote_coarse_timestamps(duration_secs: f64) -> Vec<(f64, f64, f64)> {
-    if !duration_secs.is_finite() || duration_secs <= 10.0 {
+fn is_timestamp_covered(cues: &[TileCue], ts: f64, tol: f64) -> bool {
+    cues.iter().any(|c| (c.start_secs - ts).abs() < tol)
+}
+
+fn is_transient_thumb_err(err: &str) -> bool {
+    err.contains("preempted")
+        || err.contains("429")
+        || err.contains("403")
+        || err.contains("busy")
+        || err.contains("timed out")
+        || err.contains("stalled")
+}
+
+/// Build a 3-pass interlaced timestamp plan (`Pass 1`: ~24 even tiles spanning `0% -> 100%`,
+/// `Pass 2`: ~80 midpoints, `Pass 3`: up to `max_tiles`) so the whole seekbar fills rapidly.
+fn compute_interlaced_timestamps(duration_secs: f64, max_tiles: usize) -> Vec<(f64, f64, f64)> {
+    if !duration_secs.is_finite() || duration_secs <= 10.0 || max_tiles == 0 {
         return Vec::new();
     }
-    let mut first_t = (duration_secs * 0.03).max(5.0);
+    let min_spacing = if duration_secs <= 600.0 { 4.0 } else { 8.0 };
+    let mut first_t = (duration_secs * 0.02).clamp(0.0, 5.0);
     if first_t >= duration_secs {
         first_t = (duration_secs * 0.1).min(duration_secs - 0.5).max(0.0);
     }
-    let last_t = (duration_secs * 0.96).max(first_t).min(duration_secs);
+    let last_t = (duration_secs * 0.98).max(first_t).min(duration_secs);
     let span = (last_t - first_t).max(0.0);
-    let count = ((span / 4.0).ceil() as usize + 1).clamp(1, REMOTE_COARSE_MAX_TILES);
-    let step = if count > 1 {
-        span / (count - 1) as f64
-    } else {
-        span
-    };
-
-    let mut samples = Vec::with_capacity(count);
-    for i in 0..count {
-        let ts = if count == 1 {
-            first_t
-        } else {
-            first_t + (i as f64) * step
-        };
-        let cue_start = if i == 0 {
-            0.0
-        } else {
-            (ts - step * 0.5).max(0.0)
-        };
-        let cue_end = if i + 1 == count {
-            duration_secs
-        } else {
-            (ts + step * 0.5).min(duration_secs)
-        };
-        samples.push((ts, cue_start, cue_end.max(cue_start + 0.5)));
+    let count = ((span / min_spacing).floor() as usize + 1).clamp(1, max_tiles);
+    if count == 1 {
+        return vec![(first_t, 0.0, duration_secs)];
     }
-    samples
+
+    let step = span / (count - 1) as f64;
+    let mut grid = Vec::with_capacity(count);
+    for i in 0..count {
+        grid.push(first_t + (i as f64) * step);
+    }
+
+    let mut picked = vec![false; count];
+    let mut out = Vec::with_capacity(count);
+    for pass_target in [RESERVOIR_PASS1_TILES, RESERVOIR_PASS2_TILES, count] {
+        let target = pass_target.min(count);
+        if target >= count {
+            for (idx, &ts) in grid.iter().enumerate() {
+                if !picked[idx] {
+                    picked[idx] = true;
+                    let start = if idx == 0 { 0.0 } else { ts };
+                    out.push((ts, start, duration_secs));
+                }
+            }
+            break;
+        }
+        let denom = target.saturating_sub(1).max(1);
+        for j in 0..target {
+            let idx = (j * (count - 1)) / denom;
+            if !picked[idx] {
+                picked[idx] = true;
+                let ts = grid[idx];
+                let start = if idx == 0 { 0.0 } else { ts };
+                out.push((ts, start, duration_secs));
+            }
+        }
+    }
+    out
 }
 
 async fn harvest_remote_coarse_mp4(
@@ -1213,7 +1514,7 @@ async fn harvest_remote_coarse_mp4(
     let Some(dur) = spec.duration_secs else {
         return;
     };
-    let samples = compute_remote_coarse_timestamps(dur);
+    let samples = compute_interlaced_timestamps(dur, REMOTE_COARSE_MAX_TILES);
     if samples.is_empty() {
         return;
     }
@@ -1250,11 +1551,12 @@ async fn harvest_remote_coarse_mp4(
 
     let mut consecutive_failures = 0usize;
     let mut aborted_early = false;
-    let mut emitted_complete = false;
+    let mut has_emitted_first = false;
+    let mut unnotified_tiles = 0usize;
+    let mut last_flush = Instant::now();
     let mut last_err = String::new();
-    let total = samples.len();
 
-    for (idx, (seek_ts, cue_start, cue_end)) in samples.into_iter().enumerate() {
+    for (seek_ts, cue_start, cue_end) in samples {
         if !is_run_current(&dir, run_id) {
             return;
         }
@@ -1299,23 +1601,28 @@ async fn harvest_remote_coarse_mp4(
                     break;
                 }
                 if matches!(add_res, Ok(true)) {
-                    let (updated, flush_res) =
-                        flush_packer_blocking(packer, run_id, Arc::clone(&flush_lock)).await;
-                    packer = updated;
-                    if let Ok(Some((sprites, tiles, covered))) = flush_res {
-                        let is_last = idx + 1 == total;
-                        if is_last {
-                            emitted_complete = true;
+                    unnotified_tiles += 1;
+                    let should_flush = (!has_emitted_first && unnotified_tiles >= 1)
+                        || unnotified_tiles >= THUMB_FLUSH_BATCH_TILES
+                        || last_flush.elapsed() >= THUMB_FLUSH_MAX_INTERVAL;
+                    if should_flush {
+                        let (updated, flush_res) =
+                            flush_packer_blocking(packer, run_id, Arc::clone(&flush_lock)).await;
+                        packer = updated;
+                        last_flush = Instant::now();
+                        if let Ok(Some((sprites, tiles, covered))) = flush_res {
+                            emit_progressive_ready(
+                                &state,
+                                &job,
+                                &spec.job_id,
+                                sprites,
+                                tiles,
+                                covered,
+                                false,
+                            );
+                            has_emitted_first = true;
+                            unnotified_tiles = 0;
                         }
-                        emit_progressive_ready(
-                            &state,
-                            &job,
-                            &spec.job_id,
-                            sprites,
-                            tiles,
-                            covered,
-                            is_last,
-                        );
                     }
                 }
             }
@@ -1335,17 +1642,32 @@ async fn harvest_remote_coarse_mp4(
     }
 
     if packer.tile_count() > 0 {
-        if aborted_early || !emitted_complete {
-            emit_progressive_ready(
-                &state,
-                &job,
-                &spec.job_id,
-                packer.sprite_count(),
-                packer.tile_count(),
-                packer.covered_until(),
-                !aborted_early,
-            );
+        if packer.is_dirty() || !has_emitted_first {
+            let (updated, flush_res) =
+                flush_packer_blocking(packer, run_id, Arc::clone(&flush_lock)).await;
+            packer = updated;
+            if let Ok(Some((sprites, tiles, covered))) = flush_res {
+                emit_progressive_ready(
+                    &state,
+                    &job,
+                    &spec.job_id,
+                    sprites,
+                    tiles,
+                    covered,
+                    !aborted_early,
+                );
+                return;
+            }
         }
+        emit_progressive_ready(
+            &state,
+            &job,
+            &spec.job_id,
+            packer.sprite_count(),
+            packer.tile_count(),
+            packer.covered_until(),
+            !aborted_early,
+        );
     } else {
         emit_thumb_event(
             &state,
@@ -1815,6 +2137,131 @@ fn build_scale_filter(opts: &FrameExtractOpts) -> String {
     }
 }
 
+async fn extract_frame_from_mkv_bytes_sized(
+    out_path: &Path,
+    prefix: bytes::Bytes,
+    cluster_chunk: bytes::Bytes,
+    opts: &FrameExtractOpts,
+) -> Result<Vec<u8>, String> {
+    if let Some(parent) = out_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Failed creating frame dir: {e}"))?;
+    }
+
+    let tmp_path = if opts.persist {
+        make_temp_output_path(out_path)
+    } else {
+        out_path.to_path_buf()
+    };
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let scale = build_scale_filter(opts);
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.kill_on_drop(true);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "matroska",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:v:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-threads",
+        "1",
+        "-frames:v",
+        "1",
+        "-update",
+        "1",
+        "-vf",
+        &scale,
+        "-q:v",
+        "5",
+    ])
+    .arg(&tmp_path);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning ffmpeg for MKV keyframe: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed opening ffmpeg stdin".to_string())?;
+
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(&prefix).await;
+        let _ = stdin.write_all(&cluster_chunk).await;
+        let _ = stdin.shutdown().await;
+    });
+
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .map_err(|_| "MKV keyframe decode timed out".to_string())?
+        .map_err(|e| format!("Failed waiting for MKV keyframe decode: {e}"))?;
+    let _ = writer.await;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ffmpeg MKV keyframe failed: {stderr}"));
+    }
+
+    let bytes = tokio::fs::read(&tmp_path)
+        .await
+        .map_err(|e| format!("Failed reading MKV keyframe JPEG: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Empty MKV keyframe JPEG produced".to_string());
+    }
+    if opts.persist && tokio::fs::rename(&tmp_path, out_path).await.is_ok() {
+        tmp_guard.disarm();
+    }
+    Ok(bytes)
+}
+
+async fn extract_mkv_keyframe_jpeg(
+    reservoir: &ReservoirHandle,
+    prefix: &bytes::Bytes,
+    byte_off: u64,
+    out_path: &Path,
+    opts: &FrameExtractOpts,
+    cache_only: bool,
+) -> Result<Vec<u8>, String> {
+    let first_chunk = if cache_only {
+        reservoir
+            .read_cached_range(byte_off, RESERVOIR_KEYFRAME_FETCH_BYTES)
+            .await
+            .ok_or_else(|| "keyframe chunk not cached".to_string())?
+    } else {
+        reservoir
+            .fetch_thumbnail_chunk(byte_off, RESERVOIR_KEYFRAME_FETCH_BYTES)
+            .await?
+    };
+
+    match extract_frame_from_mkv_bytes_sized(out_path, prefix.clone(), first_chunk.clone(), opts)
+        .await
+    {
+        Ok(jpeg) => Ok(jpeg),
+        Err(first_err)
+            if !cache_only && first_chunk.len() >= RESERVOIR_KEYFRAME_FETCH_BYTES =>
+        {
+            let larger_chunk = reservoir
+                .fetch_thumbnail_chunk(byte_off, RESERVOIR_KEYFRAME_RETRY_BYTES)
+                .await
+                .map_err(|_| first_err.clone())?;
+            extract_frame_from_mkv_bytes_sized(out_path, prefix.clone(), larger_chunk, opts).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 async fn extract_frame_from_fmp4_bytes(
     out_path: &Path,
     init_bytes: Vec<u8>,
@@ -2151,12 +2598,19 @@ async fn serve_thumb_frame(
     {
         cached
     } else {
-        let (source_url, headers, is_local_file) = state
+        let (source_url, headers, is_local_file, reservoir_weak) = state
             .thumb_sources
             .read()
             .await
             .get(&job_id)
-            .map(|s| (s.source_url.clone(), s.headers.clone(), s.is_local_file))
+            .map(|s| {
+                (
+                    s.source_url.clone(),
+                    s.headers.clone(),
+                    s.is_local_file,
+                    s.reservoir.clone(),
+                )
+            })
             .ok_or_else(|| ApiError::not_found("Unknown thumbnail preview source"))?;
 
         // Gate both local HLS and remote frame extractions behind the shared semaphore
@@ -2177,21 +2631,52 @@ async fn serve_thumb_frame(
             try_extract_local_hls_frame(&state, &source_url, bucket, &out_path).await
         {
             local_jpeg
-        } else if !is_local_file && is_remote_preview_blocked(&source_url) {
-            return Ok(Response::builder()
-                .status(StatusCode::NO_CONTENT)
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response()));
         } else {
-            let timeout_secs = if is_local_file {
-                10
-            } else {
-                PREVIEW_REMOTE_TIMEOUT_SECS
+            let preview_opts = FrameExtractOpts {
+                persist: true,
+                target_w: PREVIEW_W,
+                target_h: PREVIEW_H,
+                pad_to_exact: false,
             };
-            extract_single_frame_jpeg(&out_path, &source_url, &headers, bucket, timeout_secs)
+            let res_opt = reservoir_weak.and_then(|w| w.upgrade());
+            let mut mkv_fast_hit: Option<Vec<u8>> = None;
+            if let Some(ref res) = res_opt
+                && let (Some(cues), Some(prefix)) =
+                    (res.cues_snapshot(), res.mkv_stream_prefix().await)
+                && let Some((_, byte_off)) = cues.lookup_offset((bucket as f64 * 1000.0) as u32)
+            {
+                let cache_only = !is_local_file && is_remote_preview_blocked(&source_url);
+                if let Ok(jpeg) = extract_mkv_keyframe_jpeg(
+                    res,
+                    &prefix,
+                    byte_off,
+                    &out_path,
+                    &preview_opts,
+                    cache_only,
+                )
                 .await
-                .map_err(ApiError::upstream)?
+                {
+                    mkv_fast_hit = Some(jpeg);
+                }
+            }
+            if let Some(jpeg) = mkv_fast_hit {
+                jpeg
+            } else if !is_local_file && is_remote_preview_blocked(&source_url) {
+                return Ok(Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response()));
+            } else {
+                let timeout_secs = if is_local_file {
+                    10
+                } else {
+                    PREVIEW_REMOTE_TIMEOUT_SECS
+                };
+                extract_single_frame_jpeg(&out_path, &source_url, &headers, bucket, timeout_secs)
+                    .await
+                    .map_err(ApiError::upstream)?
+            }
         }
     };
 
@@ -2449,10 +2934,65 @@ seg_0_00002.m4s
         assert!(finished);
         assert_eq!(finished_segs.len(), 3);
 
-        let ts = compute_remote_coarse_timestamps(3600.0);
-        assert_eq!(ts.len(), REMOTE_COARSE_MAX_TILES);
-        assert!(ts[0].0 >= 5.0);
-        assert!((ts[0].0 - 108.0).abs() < 1e-6);
-        assert!(ts.windows(2).all(|w| w[1].0 > w[0].0));
+        let ts = compute_interlaced_timestamps(3000.0, RESERVOIR_THUMB_MAX_TILES);
+        assert_eq!(ts.len(), RESERVOIR_THUMB_MAX_TILES);
+        // Pass 1 spans the entire 50-minute timeline in the first 24 items.
+        let pass1: Vec<f64> = ts.iter().take(RESERVOIR_PASS1_TILES).map(|x| x.0).collect();
+        assert!(*pass1.first().unwrap() <= 5.0);
+        assert!(*pass1.last().unwrap() >= 2900.0);
+        assert!(pass1.windows(2).all(|w| w[1] > w[0]));
+        let unique_count = ts
+            .iter()
+            .map(|x| (x.0 * 10.0).round() as i64)
+            .collect::<HashSet<_>>()
+            .len();
+        assert_eq!(unique_count, RESERVOIR_THUMB_MAX_TILES);
+    }
+
+    #[tokio::test]
+    async fn decodes_mkv_keyframe_from_header_prefix_and_cues_cluster_slice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mkv_path = tmp.path().join("sample.mkv");
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=6:size=320x180:rate=10",
+            ])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "20"])
+            .arg(&mkv_path)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let raw = std::fs::read(&mkv_path).unwrap();
+        let meta = crate::mkv_cues::parse_mkv_header(&raw).expect("mkv header");
+        let prefix =
+            crate::mkv_cues::build_mkv_stream_prefix(&raw).expect("mkv stream prefix");
+        let cues_off = meta.cues_abs_offset.expect("cues offset") as usize;
+        let cues = crate::mkv_cues::parse_cues(meta, &raw[cues_off..]).expect("mkv cues");
+        assert!(cues.points.len() >= 2);
+        let (_, cluster_off) = cues.lookup_offset(3000).expect("lookup 3s keyframe");
+        let slice_start = cluster_off as usize;
+        let slice_end = (slice_start + 128 * 1024).min(raw.len());
+        let out_jpg = tmp.path().join("kf.jpg");
+        let opts = FrameExtractOpts {
+            persist: false,
+            target_w: THUMB_W,
+            target_h: THUMB_H,
+            pad_to_exact: true,
+        };
+        let jpeg = extract_frame_from_mkv_bytes_sized(
+            &out_jpg,
+            bytes::Bytes::from(prefix),
+            bytes::Bytes::copy_from_slice(&raw[slice_start..slice_end]),
+            &opts,
+        )
+        .await
+        .expect("decoded keyframe from cluster slice");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
     }
 }

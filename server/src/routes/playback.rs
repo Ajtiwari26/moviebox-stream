@@ -1600,13 +1600,19 @@ async fn prepare_from_target(
         .await;
         let skip_segments = chapters_to_skip_segments(probe.as_ref());
 
-        let jid = make_relay_key(&format!("thumb::{source_url}"));
+        let jid = sess
+            .reservoir
+            .as_ref()
+            .map(|r| format!("m_{}", r.media_id))
+            .unwrap_or_else(|| make_relay_key(&format!("thumb::{source_url}")));
+        let reservoir_weak = sess.reservoir.as_ref().map(Arc::downgrade);
         register_thumb_source(
             state,
             &jid,
             source_url.clone(),
             headers.clone(),
             is_local_file,
+            reservoir_weak.clone(),
         )
         .await;
         let thumbnails_vtt_url = if !is_live_tv {
@@ -1620,6 +1626,7 @@ async fn prepare_from_target(
                     hls_dir: Some(active_hls_dir(&sess)),
                     start_offset_secs: start_secs,
                     duration_secs,
+                    reservoir: reservoir_weak,
                 },
             )
         } else {
@@ -1705,6 +1712,7 @@ async fn prepare_from_target(
             source_url.clone(),
             headers.clone(),
             is_local_file,
+            None,
         )
         .await;
         let vtt = start_progressive_thumb_job(
@@ -1717,6 +1725,7 @@ async fn prepare_from_target(
                 hls_dir: None,
                 start_offset_secs: 0.0,
                 duration_secs,
+                reservoir: None,
             },
         );
         (Some(jid), vtt)

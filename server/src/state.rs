@@ -576,6 +576,7 @@ pub struct ThumbSource {
     pub source_url: String,
     pub headers: Vec<(String, String)>,
     pub is_local_file: bool,
+    pub reservoir: Option<std::sync::Weak<crate::reservoir::ReservoirHandle>>,
 }
 
 pub struct ThumbJob {
