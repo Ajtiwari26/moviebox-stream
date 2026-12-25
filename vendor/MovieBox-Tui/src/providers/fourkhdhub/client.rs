@@ -4,7 +4,7 @@ use crate::providers::models::{
 };
 use reqwest::Url;
 
-const DEFAULT_BASE_URL: &str = "https://4khdhub.one/";
+const DEFAULT_BASE_URL: &str = "https://4khdhub.lol/";
 const BROWSER_UA: &str = crate::net::DEFAULT_BROWSER_USER_AGENT;
 
 #[derive(thiserror::Error, Debug)]
