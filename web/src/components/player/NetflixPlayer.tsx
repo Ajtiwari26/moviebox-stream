@@ -18,6 +18,7 @@ import {
   SkipForward,
   SlidersHorizontal,
   Subtitles,
+  Sun,
   Unlock,
   Volume2,
   VolumeX,
@@ -239,6 +240,8 @@ export function NetflixPlayer({
   const [internalQualityLocked, setInternalQualityLocked] = useState(false);
   const [subtitleCues, setSubtitleCues] = useState<VttCue[]>([]);
   const [doubleTapRipple, setDoubleTapRipple] = useState<{ side: "left" | "right"; label: string } | null>(null);
+  const [brightness, setBrightness] = useState(1);
+  const [gestureHud, setGestureHud] = useState<{ kind: "brightness" | "volume"; value: number } | null>(null);
   const [volumeHover, setVolumeHover] = useState(false);
 
   const qualityLocked = qualityLockedProp ?? internalQualityLocked;
@@ -257,6 +260,18 @@ export function NetflixPlayer({
   const pendingLockConfirmRef = useRef<number | null>(null);
   const lockTimerRef = useRef<number | null>(null);
   const rippleTimerRef = useRef<number | null>(null);
+  const rippleAccumRef = useRef<{ side: "left" | "right"; total: number; at: number } | null>(null);
+  const gestureHudTimerRef = useRef<number | null>(null);
+  const brightnessRef = useRef(1);
+  brightnessRef.current = brightness;
+  const touchGestureRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    relX: number;
+    startVal: number;
+    mode: "pending" | "brightness" | "volume" | "cancel";
+  } | null>(null);
   const touchTapTimerRef = useRef<number | null>(null);
   const lastTouchTapRef = useRef<{ at: number; x: number } | null>(null);
   const lastTouchPointerAtRef = useRef(0);
@@ -1950,13 +1965,32 @@ export function NetflixPlayer({
     }
   }, []);
 
-  const triggerDoubleTapRipple = useCallback((side: "left" | "right", label: string) => {
-    setDoubleTapRipple({ side, label });
+  const triggerDoubleTapRipple = useCallback((side: "left" | "right", deltaSecs = 10) => {
+    const now = performance.now();
+    const prev = rippleAccumRef.current;
+    const total = prev && prev.side === side && now - prev.at < 750 ? prev.total + deltaSecs : deltaSecs;
+    rippleAccumRef.current = { side, total, at: now };
+    setDoubleTapRipple({ side, label: side === "left" ? `-${total}s` : `+${total}s` });
     if (rippleTimerRef.current !== null) window.clearTimeout(rippleTimerRef.current);
     rippleTimerRef.current = window.setTimeout(() => {
       rippleTimerRef.current = null;
+      rippleAccumRef.current = null;
       setDoubleTapRipple(null);
-    }, 550);
+    }, 650);
+  }, []);
+
+  const showGestureHud = useCallback((kind: "brightness" | "volume", value: number, hold = false) => {
+    setGestureHud({ kind, value });
+    if (gestureHudTimerRef.current !== null) {
+      window.clearTimeout(gestureHudTimerRef.current);
+      gestureHudTimerRef.current = null;
+    }
+    if (!hold) {
+      gestureHudTimerRef.current = window.setTimeout(() => {
+        gestureHudTimerRef.current = null;
+        setGestureHud(null);
+      }, 650);
+    }
   }, []);
 
   const closeAllMenus = useCallback(() => {
@@ -2025,9 +2059,95 @@ export function NetflixPlayer({
       onMouseMove={(e) => {
         if (!screenLocked && e.movementX !== 0) revealHud();
       }}
+      onPointerDown={(e) => {
+        if (e.pointerType !== "touch" || screenLocked || anyMenuOpen) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest("button, a, input, select, [role='slider'], [data-no-gesture]")) {
+          touchGestureRef.current = null;
+          return;
+        }
+        const rect = containerRef.current?.getBoundingClientRect();
+        const relX = rect && rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+        touchGestureRef.current = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          relX,
+          startVal: relX < 0.5 ? brightnessRef.current : mutedRef.current ? 0 : volumeRef.current,
+          mode: "pending",
+        };
+      }}
+      onPointerMove={(e) => {
+        if (e.pointerType !== "touch") return;
+        const g = touchGestureRef.current;
+        if (!g || g.pointerId !== e.pointerId || g.mode === "cancel") return;
+        const dx = e.clientX - g.startX;
+        const dy = e.clientY - g.startY;
+        if (g.mode === "pending") {
+          if (Math.abs(dx) > 18 && Math.abs(dx) >= Math.abs(dy)) {
+            g.mode = "cancel";
+            return;
+          }
+          if (Math.abs(dy) >= 14 && Math.abs(dy) > Math.abs(dx) * 1.3) {
+            g.mode = g.relX < 0.5 ? "brightness" : "volume";
+            if (touchTapTimerRef.current !== null) {
+              window.clearTimeout(touchTapTimerRef.current);
+              touchTapTimerRef.current = null;
+            }
+          } else {
+            return;
+          }
+        }
+        const rect = containerRef.current?.getBoundingClientRect();
+        const span = Math.max(160, (rect?.height ?? 360) * 0.55);
+        const delta = -dy / span;
+        if (g.mode === "brightness") {
+          const nb = Math.max(0.25, Math.min(1.25, g.startVal + delta));
+          setBrightness(nb);
+          showGestureHud("brightness", (nb - 0.25) / 1.0, true);
+        } else if (g.mode === "volume") {
+          const nv = Math.max(0, Math.min(1, g.startVal + delta));
+          setVolume(nv);
+          setMuted(nv === 0);
+          if (videoRef.current) {
+            videoRef.current.volume = nv;
+            videoRef.current.muted = nv === 0;
+          }
+          showGestureHud("volume", nv, true);
+        }
+      }}
+      onPointerCancel={() => {
+        const g = touchGestureRef.current;
+        touchGestureRef.current = null;
+        if (g && (g.mode === "brightness" || g.mode === "volume")) {
+          showGestureHud(
+            g.mode,
+            g.mode === "brightness"
+              ? (brightnessRef.current - 0.25) / 1.0
+              : mutedRef.current
+                ? 0
+                : volumeRef.current,
+            false,
+          );
+        }
+      }}
       onPointerUp={(e) => {
         if (e.pointerType !== "touch") return;
         lastTouchPointerAtRef.current = performance.now();
+        const g = touchGestureRef.current;
+        touchGestureRef.current = null;
+        if (g && (g.mode === "brightness" || g.mode === "volume")) {
+          showGestureHud(
+            g.mode,
+            g.mode === "brightness"
+              ? (brightnessRef.current - 0.25) / 1.0
+              : mutedRef.current
+                ? 0
+                : volumeRef.current,
+            false,
+          );
+          return;
+        }
         if (screenLocked) {
           revealUnlockHint();
           return;
@@ -2040,18 +2160,18 @@ export function NetflixPlayer({
         const relX = rect && rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
         const now = performance.now();
         const prev = lastTouchTapRef.current;
-        if (prev && now - prev.at < 280 && Math.abs(prev.x - relX) < 0.25 && (relX < 0.35 || relX > 0.65)) {
-          lastTouchTapRef.current = null;
+        if (prev && now - prev.at < 320 && Math.abs(prev.x - relX) < 0.28 && (relX < 0.38 || relX > 0.62)) {
+          lastTouchTapRef.current = { at: now, x: relX };
           if (touchTapTimerRef.current !== null) {
             window.clearTimeout(touchTapTimerRef.current);
             touchTapTimerRef.current = null;
           }
-          if (relX < 0.35) {
+          if (relX < 0.38) {
             skipBy(-10);
-            triggerDoubleTapRipple("left", "-10s");
+            triggerDoubleTapRipple("left", 10);
           } else {
             skipBy(10);
-            triggerDoubleTapRipple("right", "+10s");
+            triggerDoubleTapRipple("right", 10);
           }
           return;
         }
@@ -2089,7 +2209,7 @@ export function NetflixPlayer({
         if (screenLocked) return;
         if (e.target === videoRef.current) toggleFullscreen();
       }}
-      className="stream-player fixed inset-0 flex select-none items-center justify-center overflow-hidden bg-black"
+      className="stream-player fixed inset-0 flex touch-none select-none items-center justify-center overflow-hidden bg-black"
     >
       <video
         ref={videoRef}
@@ -2097,8 +2217,18 @@ export function NetflixPlayer({
         crossOrigin={API_BASE ? "use-credentials" : "anonymous"}
         className="absolute inset-0 h-full w-full object-contain transition-transform duration-200 ease-out"
         style={
-          videoTransformScale > 1.005
-            ? { transform: `scale(${videoTransformScale.toFixed(4)})`, transformOrigin: "center center" }
+          videoTransformScale > 1.005 || Math.abs(brightness - 1) > 0.01
+            ? {
+                ...(videoTransformScale > 1.005
+                  ? {
+                      transform: `scale(${videoTransformScale.toFixed(4)})`,
+                      transformOrigin: "center center",
+                    }
+                  : {}),
+                ...(Math.abs(brightness - 1) > 0.01
+                  ? { filter: `brightness(${brightness.toFixed(2)})` }
+                  : {}),
+              }
             : undefined
         }
         onResize={(e) => {
@@ -2221,6 +2351,33 @@ export function NetflixPlayer({
         onAssFallback={() => flashBadge("ASS renderer unavailable — using VTT fallback")}
         onCuesLoaded={handleCuesLoaded}
       />
+
+      {gestureHud && (
+        <div
+          className={`pointer-events-none absolute top-1/2 z-30 flex -translate-y-1/2 flex-col items-center gap-2 rounded-2xl border border-white/15 bg-black/70 px-3 py-3.5 text-white shadow-2xl backdrop-blur-md ${
+            gestureHud.kind === "brightness" ? "left-5" : "right-5"
+          }`}
+        >
+          {gestureHud.kind === "brightness" ? (
+            <Sun className="h-4 w-4 text-amber-300" />
+          ) : gestureHud.value <= 0.01 ? (
+            <VolumeX className="h-4 w-4 text-zinc-300" />
+          ) : (
+            <Volume2 className="h-4 w-4 text-white" />
+          )}
+          <div className="relative h-28 w-1.5 overflow-hidden rounded-full bg-white/20">
+            <div
+              className={`absolute inset-x-0 bottom-0 rounded-full transition-[height] duration-75 ${
+                gestureHud.kind === "brightness" ? "bg-amber-300" : "bg-[#E50914]"
+              }`}
+              style={{ height: `${Math.round(Math.max(0, Math.min(1, gestureHud.value)) * 100)}%` }}
+            />
+          </div>
+          <span className="font-mono-tech text-[11px] font-semibold">
+            {Math.round(Math.max(0, Math.min(1, gestureHud.value)) * 100)}%
+          </span>
+        </div>
+      )}
 
       {doubleTapRipple && (
         <div
