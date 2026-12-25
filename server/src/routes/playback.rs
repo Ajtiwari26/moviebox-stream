@@ -329,7 +329,7 @@ struct CachedFourKResolve {
     error: Option<String>,
 }
 
-const FOURK_POSITIVE_CACHE_TTL_SECS: u64 = 300;
+const FOURK_POSITIVE_CACHE_TTL_SECS: u64 = 1800;
 const FOURK_NEGATIVE_CACHE_TTL_SECS: u64 = 180;
 const FOURK_HEDGE_DELAY_MS: u64 = 250;
 const FOURK_HEDGE_WIDTH: usize = 4;
@@ -1108,7 +1108,7 @@ async fn prepare_from_target(
         } else {
             let probed = probe_media(&source_url, &headers).await;
             if let Some(ref info) = probed {
-                state.cache.set_json(&probe_key, info, 86_400).await;
+                state.cache.set_json(&probe_key, info, 604_800).await;
             }
             probed
         }
@@ -1216,22 +1216,43 @@ async fn prepare_from_target(
     }
 
     if (adaptive_file && probe.is_some()) || needs_ffmpeg_hls(&source_url, stream_filename.as_deref(), probe.as_ref()) {
-        let sess = create_or_restart_session(
-            state,
-            library.owner(),
-            session_id.clone(),
-            source_url.clone(),
-            headers.clone(),
-            probe.clone(),
-            max_height,
-            if want_original { "original" } else { "adaptive" },
-            start_secs,
-            is_live_tv,
-            init_timeout,
-        )
-        .await?;
+        let req_mode = if want_original { "original" } else { "adaptive" };
+        let sess = if !is_live_tv
+            && let Some(warm) = crate::ffmpeg::try_reuse_warm_session(
+                state,
+                library.owner(),
+                &source_url,
+                req_mode,
+                start_secs,
+            )
+            .await
+        {
+            log::info!(
+                "prepare_play reused warm HLS session sid={} at {:.1}s",
+                warm.id,
+                start_secs
+            );
+            warm
+        } else {
+            create_or_restart_session(
+                state,
+                library.owner(),
+                session_id.clone(),
+                source_url.clone(),
+                headers.clone(),
+                probe.clone(),
+                max_height,
+                req_mode,
+                start_secs,
+                is_live_tv,
+                init_timeout,
+            )
+            .await?
+        };
+        let requested_resume_secs = start_secs;
         let generation = active_generation(&sess);
         let start_secs = sess.start_offset_secs.lock().map(|v| *v).unwrap_or(start_secs);
+        let effective_resume_secs = requested_resume_secs.max(start_secs);
 
         let audio_tracks = sess
             .audio_tracks
@@ -1290,7 +1311,7 @@ async fn prepare_from_target(
             duration_secs,
             is_preview_sample,
             start_offset_secs: start_secs,
-            resume_position_secs: (start_secs > 0.0).then_some(start_secs),
+            resume_position_secs: (effective_resume_secs > 0.0).then_some(effective_resume_secs),
             generation: Some(generation),
             processing_mode: Some(sess.processing_mode),
             source_height: Some(sess.source_height),

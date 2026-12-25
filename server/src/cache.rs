@@ -215,15 +215,8 @@ impl CacheLayer {
             self.l1.write().await.remove(key);
         }
 
-        if let Some(env) = self.l2_read(key, now).await {
-            if let Ok(parsed) = serde_json::from_str::<T>(&env.value) {
-                self.l1_insert(key.to_string(), env.value, env.expires_at_unix, now)
-                    .await;
-                return Some(parsed);
-            }
-            let _ = tokio::fs::remove_file(self.disk_path(key)).await;
-        }
-
+        // Check Redis before L2 disk so Redis actually serves warm hits across
+        // restarts/workers and reports live hit telemetry.
         if let Some(ref cfg) = self.redis_cfg
             && let Some(raw_env) = redis_get(cfg, key).await
             && let Ok(env) = serde_json::from_str::<DiskCacheEnvelope>(&raw_env)
@@ -234,6 +227,15 @@ impl CacheLayer {
                 .await;
             self.l2_write(key, raw_env.as_bytes()).await;
             return Some(parsed);
+        }
+
+        if let Some(env) = self.l2_read(key, now).await {
+            if let Ok(parsed) = serde_json::from_str::<T>(&env.value) {
+                self.l1_insert(key.to_string(), env.value, env.expires_at_unix, now)
+                    .await;
+                return Some(parsed);
+            }
+            let _ = tokio::fs::remove_file(self.disk_path(key)).await;
         }
 
         None

@@ -899,9 +899,14 @@ export function NetflixPlayer({
       };
 
       try {
-        // Explicitly pass 0 for hls_transcode so Shaka starts at segment 0 instead of an EVENT live edge.
+        // Explicitly pass 0 for cold hls_transcode starts so Shaka avoids the EVENT live edge;
+        // on warm reused sessions, jump straight to (resume - start_offset) inside the live reservoir.
         const resolvedPlayUrl = apiUrl(playUrl);
-        const loadStartTime = session.mode === "hls_transcode" ? (pendingSeekRef.current ?? 0) : (seekTarget ?? undefined);
+        const warmOffset = Math.max(0, initialTimeRef.current - sessionOffsetRef.current);
+        const loadStartTime =
+          session.mode === "hls_transcode"
+            ? (pendingSeekRef.current ?? (warmOffset > 1 ? warmOffset : 0))
+            : (seekTarget ?? undefined);
         const mimeType = resolvedPlayUrl.includes(".m3u8") ? "application/vnd.apple.mpegurl" : undefined;
         bufferExpandedRef.current = false;
         lastStepRef.current = 0;
@@ -1831,7 +1836,9 @@ export function NetflixPlayer({
       const stable = stableSinceRef.current ? (now - stableSinceRef.current) / 1000 : 0;
       if (stable >= 1.5 && !bufferExpandedRef.current) {
         bufferExpandedRef.current = true;
-        player.configure({ streaming: { bufferingGoal: 40, rebufferingGoal: 2.5 } });
+        player.configure({
+          streaming: { bufferingGoal: 90, rebufferingGoal: 3.0, bufferBehind: 90 },
+        });
       }
       // Respect explicit quality lock: never re-enable ABR or overwrite the user's chosen rung.
       if (qualityLocked && selectedHeight !== null) {
@@ -2544,6 +2551,7 @@ export function NetflixPlayer({
       <AudioSubtitleMenu
         open={audioMenuOpen && !screenLocked}
         onClose={() => setAudioMenuOpen(false)}
+        isCompact={isCompact}
         audioOptions={unifiedAudioOptions}
         onSelectAudio={handleSelectAudio}
         subtitles={mergedSubtitles}

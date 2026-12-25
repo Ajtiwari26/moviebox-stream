@@ -822,6 +822,44 @@ fn scale_expr(rung: HlsRung) -> String {
     )
 }
 
+pub async fn try_reuse_warm_session(
+    state: &AppState,
+    owner: &Path,
+    source_url: &str,
+    quality_mode: &str,
+    start_secs: f64,
+) -> Option<Arc<TranscodeSession>> {
+    let normalized_mode = if quality_mode.eq_ignore_ascii_case("original") {
+        "original"
+    } else {
+        "adaptive"
+    };
+    let candidates: Vec<Arc<TranscodeSession>> = {
+        let map = state.transcodes.read().await;
+        map.values()
+            .filter(|s| {
+                !s.is_live_tv
+                    && s.owner == owner
+                    && s.source_url == source_url
+                    && s.quality_mode == normalized_mode
+            })
+            .cloned()
+            .collect()
+    };
+    for sess in candidates {
+        let (_gen, cur_start, cur_until, finished, cur_exited) =
+            session_generated_until_secs(&sess).await;
+        let healthy = finished || !cur_exited;
+        let covers_target = (start_secs >= cur_start - 2.0 && start_secs <= cur_until + 12.0)
+            || (start_secs < 1.5 && cur_start < 1.5);
+        if healthy && cur_until > cur_start && covers_target {
+            sess.touch();
+            return Some(sess);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_or_restart_session(
     state: &AppState,
@@ -840,6 +878,24 @@ pub async fn create_or_restart_session(
         return Err(ApiError::bad_request("Invalid transcode session id"));
     }
 
+    // Acquire a startup permit so concurrent FFmpeg initializations stay bounded.
+    let _startup_permit = tokio::time::timeout(
+        Duration::from_secs(10),
+        Arc::clone(&state.transcode_semaphore).acquire_owned(),
+    )
+    .await
+    .map_err(|_| ApiError::upstream("Transcoder busy (max concurrent streams reached)"))?
+    .map_err(|_| ApiError::internal("Transcoder semaphore closed"))?;
+
+    // Coalesce duplicate concurrent prepare_play requests for the same user/source/offset
+    // instead of killing a freshly warming encoder and restarting from byte 0.
+    if !is_live_tv
+        && let Some(reused) =
+            try_reuse_warm_session(state, owner, &source_url, quality_mode, start_secs).await
+    {
+        return Ok(reused);
+    }
+
     {
         let existing_map = state.transcodes.read().await;
         if !existing_map.contains_key(&session_id)
@@ -850,15 +906,6 @@ pub async fn create_or_restart_session(
             ));
         }
     }
-
-    // Acquire a startup permit so concurrent FFmpeg initializations stay bounded.
-    let _startup_permit = tokio::time::timeout(
-        Duration::from_secs(10),
-        Arc::clone(&state.transcode_semaphore).acquire_owned(),
-    )
-    .await
-    .map_err(|_| ApiError::upstream("Transcoder busy (max concurrent streams reached)"))?
-    .map_err(|_| ApiError::internal("Transcoder semaphore closed"))?;
 
     // Replace both same-session restarts and abandoned duplicate sessions from the
     // same user on the same source URL (e.g. mobile tab refresh / double launch)
@@ -978,9 +1025,22 @@ pub async fn create_or_restart_session(
     let mut fallback_audio = probe.is_none() && audio_tracks.is_empty();
     crate::thumbs::mark_playback_priority(&source_url, 25);
 
+    // Multi-connection sliding-window byte-range reservoir ("capacitor") for slow remote
+    // HTTP sources (e.g. PixelDrain per-connection throttle). Transparently falls back
+    // to direct URL when range requests are unsupported or file is small/local.
+    let reservoir = if !is_live_tv {
+        crate::reservoir::create_reservoir(&state.stream_http, &source_url, &headers, None).await
+    } else {
+        None
+    };
+    let (input_url, input_headers): (&str, &[(String, String)]) = match reservoir.as_ref() {
+        Some(r) => (r.local_url.as_str(), &[]),
+        None => (source_url.as_str(), &headers),
+    };
+
     let (mut child, stderr_tail) = spawn_hls_ffmpeg(
-        &source_url,
-        &headers,
+        input_url,
+        input_headers,
         &gen_dir,
         can_copy_video,
         &rungs,
@@ -1084,6 +1144,7 @@ pub async fn create_or_restart_session(
         current_generation: AtomicU64::new(initial_gen),
         is_live_tv,
         processing_mode,
+        reservoir,
     });
 
     {
@@ -1281,9 +1342,14 @@ pub async fn seek_session(
     } else {
         ladder_from_heights(&existing.output_heights)
     };
+    let (seek_input_url, seek_input_headers): (&str, &[(String, String)]) =
+        match existing.reservoir.as_ref() {
+            Some(r) => (r.local_url.as_str(), &[]),
+            None => (existing.source_url.as_str(), &existing.headers),
+        };
     let (mut new_child, stderr_tail) = match spawn_hls_ffmpeg(
-        &existing.source_url,
-        &existing.headers,
+        seek_input_url,
+        seek_input_headers,
         &next_dir,
         existing.can_copy_video,
         &seek_rungs,
@@ -1465,7 +1531,9 @@ async fn spawn_hls_ffmpeg(
         ]);
     }
     apply_input_headers(&mut cmd, source_url, headers);
-    apply_streaming_resilience(&mut cmd, source_url, use_max_retries);
+    if !source_url.starts_with("http://127.0.0.1:") {
+        apply_streaming_resilience(&mut cmd, source_url, use_max_retries);
+    }
     cmd.arg("-i").arg(source_url);
 
     let vod_transcode = !can_copy_video && !is_live_tv;
@@ -1786,7 +1854,9 @@ pub async fn extract_embedded_subtitle(
     cmd.kill_on_drop(true);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
     apply_input_headers(&mut cmd, source_url, headers);
-    apply_streaming_resilience(&mut cmd, source_url, use_max_retries);
+    if !source_url.starts_with("http://127.0.0.1:") {
+        apply_streaming_resilience(&mut cmd, source_url, use_max_retries);
+    }
     cmd.arg("-i").arg(source_url);
     cmd.arg("-map").arg(format!("0:s:{sub_index}"));
     let out_fmt = if matches!(format, "ass" | "ssa") {

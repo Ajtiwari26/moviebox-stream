@@ -551,6 +551,7 @@ pub struct TranscodeSession {
     pub last_access: Mutex<Instant>,
     pub child: Mutex<Option<tokio::process::Child>>,
     pub seek_lock: tokio::sync::Mutex<()>,
+    pub reservoir: Option<Arc<crate::reservoir::ReservoirHandle>>,
 }
 
 impl TranscodeSession {

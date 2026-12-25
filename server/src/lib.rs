@@ -3,6 +3,7 @@ pub mod cache;
 pub mod ffmpeg;
 pub mod firestore;
 pub mod relay;
+pub mod reservoir;
 pub mod routes;
 pub mod security;
 pub mod state;
