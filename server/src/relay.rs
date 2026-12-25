@@ -303,51 +303,97 @@ fn parse_relay_target_url(path_and_query: &str, prefix: &str) -> Option<String> 
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedManifest {
+    ct: String,
+    final_url: String,
+    raw_text: String,
+}
+
+fn is_vod_manifest(url_lower: &str, raw_text: &str) -> bool {
+    if url_lower.ends_with(".mpd") || raw_text.contains("<MPD") {
+        let lower_body = raw_text.to_ascii_lowercase();
+        !lower_body.contains("type=\"dynamic\"") && !lower_body.contains("type='dynamic'")
+    } else {
+        raw_text.contains("#EXT-X-ENDLIST")
+    }
+}
+
 async fn serve_manifest(
     state: &AppState,
     entry: &Arc<RelayEntry>,
     target_url: &str,
     forward_all: bool,
 ) -> Result<Response, ApiError> {
-    let mut req = state.http.get(target_url);
-    for (name, val) in &entry.headers {
-        if should_forward_header(forward_all, name) {
-            req = req.header(name.as_str(), val.as_str());
+    let manifest_key = format!("manifest:{}", crate::cache::md5_hex(target_url));
+    let (ct, final_url, raw_text) = if let Some(cached) = state
+        .cache
+        .get_json::<CachedManifest>(&manifest_key)
+        .await
+    {
+        (cached.ct, cached.final_url, cached.raw_text)
+    } else {
+        let mut req = state.http.get(target_url);
+        for (name, val) in &entry.headers {
+            if should_forward_header(forward_all, name) {
+                req = req.header(name.as_str(), val.as_str());
+            }
         }
-    }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ApiError::upstream(format!("Manifest request failed: {e}")))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ApiError::upstream(format!("Manifest request failed: {e}")))?;
 
-    let final_url = resp.url().to_string();
-    validate_outbound_url(&final_url, state.allow_private_net)
-        .await
-        .map_err(ApiError::bad_request)?;
+        let final_url = resp.url().to_string();
+        validate_outbound_url(&final_url, state.allow_private_net)
+            .await
+            .map_err(ApiError::bad_request)?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(ApiError::upstream(format!(
-            "Upstream manifest returned HTTP {status}"
-        )));
-    }
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ApiError::upstream(format!(
+                "Upstream manifest returned HTTP {status}"
+            )));
+        }
 
-    let ct = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(if final_url.contains(".mpd") {
-            "application/dash+xml"
-        } else {
-            "application/vnd.apple.mpegurl"
-        })
-        .to_string();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(if final_url.contains(".mpd") {
+                "application/dash+xml"
+            } else {
+                "application/vnd.apple.mpegurl"
+            })
+            .to_string();
 
-    let raw_bytes = read_body_limited(resp, MAX_MANIFEST_BYTES)
-        .await
-        .map_err(|e| ApiError::upstream(format!("Manifest body error: {e}")))?;
-    let raw_text = String::from_utf8_lossy(&raw_bytes);
+        let raw_bytes = read_body_limited(resp, MAX_MANIFEST_BYTES)
+            .await
+            .map_err(|e| ApiError::upstream(format!("Manifest body error: {e}")))?;
+        let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+
+        let fetched_lower = final_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&final_url)
+            .to_ascii_lowercase();
+        if is_vod_manifest(&fetched_lower, &raw_text) {
+            state
+                .cache
+                .set_json(
+                    &manifest_key,
+                    &CachedManifest {
+                        ct: ct.clone(),
+                        final_url: final_url.clone(),
+                        raw_text: raw_text.clone(),
+                    },
+                    600,
+                )
+                .await;
+        }
+        (ct, final_url, raw_text)
+    };
 
     let lower = final_url
         .split(['?', '#'])

@@ -20,7 +20,7 @@ use crate::sync_store::{
 const KEYS_URL: &str =
     "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 pub const TTL: u64 = 30 * 24 * 60 * 60; // 30 days for persistent cross-device sessions
-const SESSION_CACHE_TTL: Duration = Duration::from_secs(60);
+const SESSION_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Deserialize)]
 struct Claims {

@@ -193,6 +193,7 @@ pub fn allowed_cors_layer() -> CorsLayer {
             header::CONTENT_RANGE,
             header::ACCEPT_RANGES,
         ])
+        .max_age(std::time::Duration::from_secs(600))
 }
 
 #[derive(Serialize)]

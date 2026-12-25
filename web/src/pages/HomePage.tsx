@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Radio, RefreshCw, Tv } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
@@ -10,8 +10,10 @@ export function HomePage() {
   const navigate = useNavigate();
   const [data, setData] = useState<HomeResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const lastLoadAtRef = useRef(0);
 
   const load = async () => {
+    lastLoadAtRef.current = Date.now();
     setLoading(true);
     try {
       const res = await api.getHome();
@@ -33,7 +35,13 @@ export function HomePage() {
 
   useEffect(() => {
     void load();
-    const onSynced = () => void load();
+    const onSynced = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ prefs?: unknown; history_revision?: number } | undefined>).detail;
+      // Skip prefs-only sync events or redundant echoes immediately after initial load.
+      if (detail?.prefs && detail.history_revision === undefined) return;
+      if (Date.now() - lastLoadAtRef.current < 2500) return;
+      void load();
+    };
     window.addEventListener("moviebox:synced", onSynced);
     return () => window.removeEventListener("moviebox:synced", onSynced);
   }, []);

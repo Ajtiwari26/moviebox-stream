@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -12,7 +12,9 @@ use axum::response::Response;
 use axum::routing::get;
 use bytes::{Bytes, BytesMut};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, OnceCell, RwLock};
+use tokio::sync::{Notify, RwLock};
+#[cfg(not(test))]
+use tokio::sync::OnceCell;
 use tokio_stream::StreamExt;
 
 pub const DEFAULT_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
@@ -22,10 +24,31 @@ const MIN_RESERVOIR_FILE_SIZE: u64 = 8 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const BLOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BLOCK_RETRIES: u32 = 5;
+const MAX_RATE_LIMIT_RETRIES: u32 = 12;
+const AIMD_STEP_UP_STREAK: usize = 6;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn is_pixeldrain_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("pixeldrain.")
+}
+
+fn is_concurrency_limit_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("max_concurrent_downloads")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+}
 
 fn build_reservoir_http(fallback: &reqwest::Client) -> reqwest::Client {
     // Dedicated HTTP/1.1 client with no gzip so byte-range offsets stay exact and
-    // match curl/ffmpeg behavior against strict hosts like PixelDrain.
+    // match curl/ffmpeg behavior against strict hosts like PixelDrain. Short idle
+    // timeout releases server-side connection slots quickly.
     moviebox_tui::net::http_client_builder_base()
         .http1_only()
         .no_gzip()
@@ -33,7 +56,8 @@ fn build_reservoir_http(fallback: &reqwest::Client) -> reqwest::Client {
         .no_deflate()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(12)
+        .pool_idle_timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(8)
         .build()
         .unwrap_or_else(|_| fallback.clone())
 }
@@ -45,33 +69,48 @@ struct LoopbackServer {
     registry: ReservoirRegistry,
 }
 
+#[cfg(not(test))]
 static LOOPBACK: OnceCell<Result<LoopbackServer, String>> = OnceCell::const_new();
 
-async fn ensure_loopback_server() -> Option<&'static LoopbackServer> {
-    let res = LOOPBACK
-        .get_or_init(|| async {
-            let registry: ReservoirRegistry = Arc::new(RwLock::new(HashMap::new()));
-            let app = Router::new()
-                .route("/r/{token}/media", get(handle_reservoir_req).head(handle_reservoir_req))
-                .with_state(Arc::clone(&registry));
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .map_err(|e| format!("Failed binding reservoir loopback port: {e}"))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| format!("Failed reading reservoir local_addr: {e}"))?
-                .port();
-            tokio::spawn(async move {
-                if let Err(err) = axum::serve(listener, app).await {
-                    log::warn!("Reservoir loopback server exited: {err}");
-                }
-            });
-            log::info!("Byte-range reservoir loopback server bound on 127.0.0.1:{port}");
-            Ok(LoopbackServer { port, registry })
-        })
-        .await;
+async fn bind_loopback_server() -> Result<LoopbackServer, String> {
+    let registry: ReservoirRegistry = Arc::new(RwLock::new(HashMap::new()));
+    let app = Router::new()
+        .route("/r/{token}/media", get(handle_reservoir_req).head(handle_reservoir_req))
+        .with_state(Arc::clone(&registry));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed binding reservoir loopback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed reading reservoir local_addr: {e}"))?
+        .port();
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            log::warn!("Reservoir loopback server exited: {err}");
+        }
+    });
+    log::info!("Byte-range reservoir loopback server bound on 127.0.0.1:{port}");
+    Ok(LoopbackServer { port, registry })
+}
+
+#[cfg(not(test))]
+async fn ensure_loopback_server() -> Option<(u16, ReservoirRegistry)> {
+    let res = LOOPBACK.get_or_init(bind_loopback_server).await;
     match res {
-        Ok(srv) => Some(srv),
+        Ok(srv) => Some((srv.port, Arc::clone(&srv.registry))),
+        Err(err) => {
+            log::warn!("{err}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+async fn ensure_loopback_server() -> Option<(u16, ReservoirRegistry)> {
+    // Isolate each #[tokio::test] runtime so exiting tests cannot tear down
+    // a sibling test's shared loopback server mid-stream.
+    match bind_loopback_server().await {
+        Ok(srv) => Some((srv.port, srv.registry)),
         Err(err) => {
             log::warn!("{err}");
             None
@@ -87,6 +126,11 @@ struct ReservoirCore {
     block_size: u64,
     total_blocks: u64,
     window_blocks: usize,
+    max_concurrency: usize,
+    active_limit: AtomicUsize,
+    success_streak: AtomicUsize,
+    cooldown_until_ms: AtomicU64,
+    last_throttle_log_ms: AtomicU64,
     pinned: HashSet<u64>,
     blocks: Mutex<HashMap<u64, Bytes>>,
     in_flight: Mutex<HashSet<u64>>,
@@ -114,9 +158,16 @@ impl ReservoirCore {
         if self.cancelled.load(Ordering::Acquire) {
             return None;
         }
+        if self.fatal_error.lock().ok().is_some_and(|f| f.is_some()) {
+            return None;
+        }
         let now = Instant::now();
         let blocks = self.blocks.lock().ok()?;
         let mut in_flight = self.in_flight.lock().ok()?;
+        let limit = self.active_limit.load(Ordering::Acquire).max(1);
+        if in_flight.len() >= limit {
+            return None;
+        }
         let failed = self.failed.lock().ok()?;
 
         let eligible = |idx: u64| -> bool {
@@ -191,8 +242,17 @@ impl ReservoirCore {
                 blocks.retain(|&k, _| self.is_pinned(k) || (k >= keep_min && k <= keep_max));
             }
         }
+        let prev_streak = self.success_streak.fetch_add(1, Ordering::AcqRel) + 1;
+        if prev_streak >= AIMD_STEP_UP_STREAK {
+            self.success_streak.store(0, Ordering::Release);
+            let _ = self
+                .active_limit
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur < self.max_concurrency).then_some(cur + 1)
+                });
+        }
         self.ready_notify.notify_waiters();
-        self.work_notify.notify_one();
+        self.work_notify.notify_waiters();
     }
 
     fn record_failure(&self, idx: u64, fatal: bool, msg: String) {
@@ -203,7 +263,9 @@ impl ReservoirCore {
             if let Ok(mut f) = self.fatal_error.lock() {
                 *f = Some(msg);
             }
+            self.cancelled.store(true, Ordering::Release);
             self.ready_notify.notify_waiters();
+            self.work_notify.notify_waiters();
             return;
         }
         let attempts = if let Ok(mut failed) = self.failed.lock() {
@@ -219,9 +281,63 @@ impl ReservoirCore {
             if let Ok(mut f) = self.fatal_error.lock() {
                 *f = Some(format!("Block {idx} failed after {attempts} attempts: {msg}"));
             }
+            self.cancelled.store(true, Ordering::Release);
             self.ready_notify.notify_waiters();
+            self.work_notify.notify_waiters();
         } else {
             self.work_notify.notify_one();
+        }
+    }
+
+    fn handle_throttle(&self, idx: u64, status: StatusCode, ver: reqwest::Version, snippet: &str) {
+        if let Ok(mut in_flight) = self.in_flight.lock() {
+            in_flight.remove(&idx);
+        }
+        self.success_streak.store(0, Ordering::Release);
+        let attempts = if let Ok(mut failed) = self.failed.lock() {
+            let entry = failed.entry(idx).or_insert((0, Instant::now()));
+            entry.0 += 1;
+            let exp = entry.0.saturating_sub(1).min(3);
+            let backoff_ms = (400u64.saturating_mul(1 << exp)).min(2500);
+            entry.1 = Instant::now() + Duration::from_millis(backoff_ms);
+            let until = now_epoch_ms().saturating_add(backoff_ms);
+            self.cooldown_until_ms.fetch_max(until, Ordering::AcqRel);
+            entry.0
+        } else {
+            MAX_RATE_LIMIT_RETRIES
+        };
+        let floor = if attempts >= 3 { 1 } else { 2.min(self.max_concurrency.max(1)) };
+        let new_limit = self
+            .active_limit
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1).max(floor))
+            })
+            .map(|prev| prev.saturating_sub(1).max(floor))
+            .unwrap_or(floor);
+
+        let now = now_epoch_ms();
+        let prev_log = self.last_throttle_log_ms.load(Ordering::Acquire);
+        if now.saturating_sub(prev_log) >= 2000
+            && self
+                .last_throttle_log_ms
+                .compare_exchange(prev_log, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let clean_url = moviebox_tui::logging::sanitize_url(&self.url);
+            log::warn!(
+                "Reservoir throttled ({ver:?} HTTP {status}) on block {idx} (attempt {attempts}/{MAX_RATE_LIMIT_RETRIES}); active_limit={new_limit} url={clean_url} body={snippet}"
+            );
+        }
+
+        if attempts >= MAX_RATE_LIMIT_RETRIES {
+            if let Ok(mut f) = self.fatal_error.lock() {
+                *f = Some(format!(
+                    "Block {idx} rate-limited {attempts} times (HTTP {status})"
+                ));
+            }
+            self.cancelled.store(true, Ordering::Release);
+            self.ready_notify.notify_waiters();
+            self.work_notify.notify_waiters();
         }
     }
 
@@ -260,12 +376,19 @@ async fn run_worker(core: Arc<ReservoirCore>) {
         if core.cancelled.load(Ordering::Acquire) {
             return;
         }
+        let until = core.cooldown_until_ms.load(Ordering::Acquire);
+        let now = now_epoch_ms();
+        if until > now {
+            let wait_ms = (until - now).min(3000);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            continue;
+        }
         let Some(idx) = core.next_block_to_fetch() else {
             let notified = core.work_notify.notified();
             if core.cancelled.load(Ordering::Acquire) {
                 return;
             }
-            let _ = tokio::time::timeout(Duration::from_millis(500), notified).await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
             continue;
         };
 
@@ -298,6 +421,16 @@ async fn run_worker(core: Arc<ReservoirCore>) {
 
         let status = resp.status();
         let ver = resp.version();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let body = tokio::time::timeout(Duration::from_secs(2), resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let snippet: String = body.chars().take(240).collect();
+            core.handle_throttle(idx, status, ver, &snippet);
+            continue;
+        }
         if status == StatusCode::NOT_FOUND || status == StatusCode::GONE || status == StatusCode::FORBIDDEN {
             let body = tokio::time::timeout(Duration::from_secs(2), resp.text())
                 .await
@@ -305,12 +438,16 @@ async fn run_worker(core: Arc<ReservoirCore>) {
                 .and_then(Result::ok)
                 .unwrap_or_default();
             let snippet: String = body.chars().take(240).collect();
+            if status == StatusCode::FORBIDDEN && is_concurrency_limit_body(&body) {
+                core.handle_throttle(idx, status, ver, &snippet);
+                continue;
+            }
             let clean_url = moviebox_tui::logging::sanitize_url(&core.url);
             log::warn!(
                 "Reservoir {ver:?} HTTP {status} on block {idx} ({start}-{end}) url={clean_url} body={snippet}"
             );
             core.record_failure(idx, true, format!("Upstream rejected range with HTTP {status}"));
-            continue;
+            return;
         }
         if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
             core.record_failure(idx, false, format!("Unexpected HTTP {status}"));
@@ -456,25 +593,30 @@ pub async fn create_reservoir(
 
     // Pre-validate a real 2 MiB block fetch (block 0) before returning the handle so
     // any upstream 403/hotlink block falls back transparently to direct URL instead of
-    // crashing FFmpeg on byte 0.
+    // crashing FFmpeg on byte 0. Retry briefly on transient concurrency caps.
     let block_size = DEFAULT_BLOCK_SIZE;
     let b0_end = block_size.min(total_size).saturating_sub(1);
     let b0_expected = (b0_end + 1) as usize;
-    let mut b0_req = client.get(url).header(header::RANGE, format!("bytes=0-{b0_end}"));
-    for (k, v) in headers {
-        if let (Ok(name), Ok(val)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            b0_req = b0_req.header(name, val);
+    let mut b0_resp_opt = None;
+    for attempt in 0..3u64 {
+        let mut b0_req = client.get(url).header(header::RANGE, format!("bytes=0-{b0_end}"));
+        for (k, v) in headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                b0_req = b0_req.header(name, val);
+            }
         }
-    }
-    let b0_resp = tokio::time::timeout(Duration::from_secs(8), b0_req.send())
-        .await
-        .ok()?
-        .ok()?;
-    let b0_status = b0_resp.status();
-    if b0_status != StatusCode::PARTIAL_CONTENT && b0_status != StatusCode::OK {
+        let b0_resp = tokio::time::timeout(Duration::from_secs(8), b0_req.send())
+            .await
+            .ok()?
+            .ok()?;
+        let b0_status = b0_resp.status();
+        if b0_status == StatusCode::PARTIAL_CONTENT || b0_status == StatusCode::OK {
+            b0_resp_opt = Some(b0_resp);
+            break;
+        }
         let ver = b0_resp.version();
         let body = tokio::time::timeout(Duration::from_secs(2), b0_resp.text())
             .await
@@ -482,12 +624,23 @@ pub async fn create_reservoir(
             .and_then(Result::ok)
             .unwrap_or_default();
         let snippet: String = body.chars().take(240).collect();
+        let retryable = b0_status == StatusCode::TOO_MANY_REQUESTS
+            || (b0_status == StatusCode::FORBIDDEN && is_concurrency_limit_body(&body));
+        if retryable && attempt < 2 {
+            log::warn!(
+                "Reservoir preflight block 0 throttled ({ver:?} HTTP {b0_status}, attempt {}); retrying",
+                attempt + 1
+            );
+            tokio::time::sleep(Duration::from_millis(600 * (attempt + 1))).await;
+            continue;
+        }
         log::warn!(
             "Reservoir preflight block 0 failed ({ver:?} HTTP {b0_status}) url={} body={snippet}; falling back to direct URL",
             moviebox_tui::logging::sanitize_url(url)
         );
         return None;
     }
+    let b0_resp = b0_resp_opt?;
     let mut b0_buf = BytesMut::with_capacity(b0_expected);
     let mut b0_stream = b0_resp.bytes_stream();
     while let Some(item) = tokio::time::timeout(Duration::from_secs(8), b0_stream.next())
@@ -512,7 +665,7 @@ pub async fn create_reservoir(
         return None;
     }
 
-    let srv = ensure_loopback_server().await?;
+    let (srv_port, srv_registry) = ensure_loopback_server().await?;
     let total_blocks = total_size.div_ceil(block_size);
     let mut pinned = HashSet::new();
     pinned.insert(0);
@@ -527,6 +680,11 @@ pub async fn create_reservoir(
     initial_blocks.insert(0, b0_buf.freeze());
 
     let concurrency = configured_concurrency();
+    let initial_limit = if is_pixeldrain_url(url) {
+        concurrency.clamp(1, 3)
+    } else {
+        concurrency
+    };
     let window_blocks = configured_window_blocks();
     let core = Arc::new(ReservoirCore {
         http: client,
@@ -536,6 +694,11 @@ pub async fn create_reservoir(
         block_size,
         total_blocks,
         window_blocks,
+        max_concurrency: concurrency,
+        active_limit: AtomicUsize::new(initial_limit),
+        success_streak: AtomicUsize::new(0),
+        cooldown_until_ms: AtomicU64::new(0),
+        last_throttle_log_ms: AtomicU64::new(0),
         pinned,
         blocks: Mutex::new(initial_blocks),
         in_flight: Mutex::new(HashSet::new()),
@@ -553,14 +716,14 @@ pub async fn create_reservoir(
     }
 
     let token = uuid::Uuid::new_v4().simple().to_string();
-    srv.registry
+    srv_registry
         .write()
         .await
         .insert(token.clone(), Arc::clone(&core));
 
-    let local_url = format!("http://127.0.0.1:{}/r/{token}/media", srv.port);
+    let local_url = format!("http://127.0.0.1:{srv_port}/r/{token}/media");
     log::info!(
-        "Created byte-range reservoir ({:.1} MiB, {total_blocks} blocks, {concurrency} workers, window={window_blocks})",
+        "Created byte-range reservoir ({:.1} MiB, {total_blocks} blocks, {concurrency} workers, init_limit={initial_limit}, window={window_blocks})",
         total_size as f64 / (1024.0 * 1024.0),
     );
     Some(Arc::new(ReservoirHandle {
@@ -568,7 +731,7 @@ pub async fn create_reservoir(
         local_url,
         total_size,
         core,
-        registry: Arc::clone(&srv.registry),
+        registry: srv_registry,
     }))
 }
 
@@ -783,6 +946,84 @@ mod tests {
         let gone = client.get(&local_url).send().await.expect("after drop");
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pixeldrain_max_concurrent_downloads_retries_and_throttles_gracefully() {
+        let total = 5 * 1024 * 1024usize;
+        let payload = Arc::new(
+            (0..total)
+                .map(|i| ((i * 17 + 3) % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        let p_clone = Arc::clone(&payload);
+        let throttled_once = Arc::new(AtomicUsize::new(0));
+        let t_clone = Arc::clone(&throttled_once);
+
+        let app = Router::new().route(
+            "/pixeldrain.dev/api/file/test",
+            get(move |headers: HeaderMap| {
+                let data = Arc::clone(&p_clone);
+                let throttled = Arc::clone(&t_clone);
+                async move {
+                    let total_len = data.len() as u64;
+                    let raw = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+                    if let Some(spec) = raw
+                        && let Some((s, e)) = parse_range_header(spec, total_len)
+                    {
+                        // Simulate PixelDrain returning 403 max_concurrent_downloads on the first two block-1/2 attempts
+                        if s >= 2 * 1024 * 1024 && throttled.fetch_add(1, Ordering::AcqRel) < 2 {
+                            return Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(
+                                    r#"{"success":false,"value":"max_concurrent_downloads","message":"limit"}"#,
+                                ))
+                                .expect("403 resp");
+                        }
+                        let slice = Bytes::copy_from_slice(&data[s as usize..=e as usize]);
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{total_len}"))
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .body(Body::from(slice))
+                            .expect("206 resp");
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(Bytes::copy_from_slice(&data)))
+                        .expect("200 resp")
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}/pixeldrain.dev/api/file/test");
+        let resv = create_reservoir(&client, &url, &[], Some(1024))
+            .await
+            .expect("reservoir created");
+
+        assert_eq!(resv.core.active_limit.load(Ordering::Acquire), 3);
+
+        let resp = client
+            .get(&resv.local_url)
+            .header(header::RANGE, "bytes=1900000-4300000")
+            .send()
+            .await
+            .expect("range req");
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let bytes = resp.bytes().await.expect("bytes");
+        assert_eq!(&bytes[..], &payload[1900000..=4300000]);
+        assert!(throttled_once.load(Ordering::Acquire) >= 2);
+        assert!(resv.core.active_limit.load(Ordering::Acquire) <= 2);
+
+        drop(resv);
         server_task.abort();
     }
 }
