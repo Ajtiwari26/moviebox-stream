@@ -319,6 +319,12 @@ struct ResolvedPlayTarget {
     init_timeout: std::time::Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum CacheFailureKind {
+    Terminal,
+    TransientHost,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedFourKResolve {
     ok: bool,
@@ -327,10 +333,13 @@ struct CachedFourKResolve {
     source_label: String,
     max_height: Option<u64>,
     error: Option<String>,
+    #[serde(default)]
+    failure_kind: Option<CacheFailureKind>,
 }
 
 const FOURK_POSITIVE_CACHE_TTL_SECS: u64 = 1800;
-const FOURK_NEGATIVE_CACHE_TTL_SECS: u64 = 180;
+const FOURK_TERMINAL_NEGATIVE_TTL_SECS: u64 = 1800;
+const FOURK_TRANSIENT_NEGATIVE_TTL_SECS: u64 = 20;
 const FOURK_HEDGE_DELAY_MS: u64 = 250;
 const FOURK_HEDGE_WIDTH: usize = 4;
 
@@ -559,38 +568,104 @@ async fn prepare_play(
             .as_ref()
             .ok_or_else(|| ApiError::upstream("4KHDHub unavailable"))?
             .clone();
+        let broker = crate::host_broker::HostBroker::global();
+        let quality_pref = crate::ranking::QualityPref::from_mode(req.quality_mode.as_deref());
+        let explicit_pin = req
+            .release_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let dur_hint = req.duration_hint_secs.map(|d| d.max(60.0) as u64);
 
         // Check L1/L2 cache first: serve cached healthy targets immediately and skip dead tombstones.
         let mut cached_healthy = Vec::new();
         let mut to_resolve = Vec::new();
         let mut tombstoned = Vec::new();
+        let mut saturated_hosts: std::collections::HashSet<crate::host_broker::HostKey> =
+            std::collections::HashSet::new();
+
         for (cand_idx, rel_key, reg) in registered_candidates.iter() {
             let ck = fourk_resolve_cache_key(&reg.release);
             match state.cache.get_json::<CachedFourKResolve>(&ck).await {
                 Some(entry) if entry.ok => {
                     if let Some(url) = entry.url {
-                        cached_healthy.push((*cand_idx, rel_key.clone(), reg.clone(), ck, url, entry.headers, entry.source_label, entry.max_height));
+                        let score = crate::ranking::score_release(
+                            &reg.release,
+                            Some(&url),
+                            Some(&entry.source_label),
+                            dur_hint,
+                            quality_pref,
+                            broker,
+                        );
+                        cached_healthy.push((
+                            *cand_idx,
+                            score,
+                            rel_key.clone(),
+                            reg.clone(),
+                            ck,
+                            url,
+                            entry.headers,
+                            entry.source_label,
+                            entry.max_height,
+                        ));
                     } else {
-                        to_resolve.push((*cand_idx, rel_key.clone(), reg.clone(), ck));
+                        let score = crate::ranking::score_release(
+                            &reg.release,
+                            None,
+                            None,
+                            dur_hint,
+                            quality_pref,
+                            broker,
+                        );
+                        to_resolve.push((*cand_idx, score, rel_key.clone(), reg.clone(), ck));
                     }
                 }
                 Some(entry) => {
                     if let Some(err) = entry.error {
                         last_err_msg = err;
                     }
-                    tombstoned.push((*cand_idx, rel_key.clone(), reg.clone(), ck));
+                    let score = crate::ranking::score_release(
+                        &reg.release,
+                        None,
+                        None,
+                        dur_hint,
+                        quality_pref,
+                        broker,
+                    );
+                    tombstoned.push((*cand_idx, score, rel_key.clone(), reg.clone(), ck));
                 }
                 None => {
-                    to_resolve.push((*cand_idx, rel_key.clone(), reg.clone(), ck));
+                    let score = crate::ranking::score_release(
+                        &reg.release,
+                        None,
+                        None,
+                        dur_hint,
+                        quality_pref,
+                        broker,
+                    );
+                    to_resolve.push((*cand_idx, score, rel_key.clone(), reg.clone(), ck));
                 }
             }
         }
 
-        // Try cached healthy releases first (lowest cand_idx first).
-        for (cand_idx, rel_key, reg, ck, url, headers, source_label, max_height) in cached_healthy {
+        // In Auto mode without an explicit release_key pin, rank healthy candidates by
+        // host tier + bitrate feasibility so an 8.7 GiB PixelDrain REMUX never blocks startup.
+        if !explicit_pin && quality_pref == crate::ranking::QualityPref::Auto {
+            cached_healthy.sort_by_key(|(cand_idx, score, ..)| (std::cmp::Reverse(*score), *cand_idx));
+            to_resolve.sort_by_key(|(cand_idx, score, ..)| (std::cmp::Reverse(*score), *cand_idx));
+        }
+
+        // Try cached healthy releases first.
+        for (cand_idx, _score, rel_key, reg, ck, url, headers, source_label, max_height) in
+            cached_healthy
+        {
             if std::time::Instant::now() >= deadline {
                 last_err_msg = "Timed out trying playback mirrors (55s budget exceeded)".to_string();
                 break;
+            }
+            let hk = crate::host_broker::HostKey::from_url(&url);
+            if saturated_hosts.contains(&hk) {
+                continue;
             }
             let rel = &reg.release;
             let seed = (
@@ -631,7 +706,20 @@ async fn prepare_play(
                     return Ok(Json(resp));
                 }
                 Err(e) => {
-                    log::warn!("Cached 4KHDHub candidate {} failed playback init: {}", rel.filename, e.message);
+                    let is_transient = e.code == "HOST_SATURATED"
+                        || e.message.to_ascii_lowercase().contains("timed out")
+                        || e.message.contains("max_concurrent_downloads");
+                    let (fkind, ttl) = if is_transient {
+                        saturated_hosts.insert(hk);
+                        (CacheFailureKind::TransientHost, FOURK_TRANSIENT_NEGATIVE_TTL_SECS)
+                    } else {
+                        (CacheFailureKind::Terminal, FOURK_TERMINAL_NEGATIVE_TTL_SECS)
+                    };
+                    log::warn!(
+                        "Cached 4KHDHub candidate {} failed playback init ({fkind:?}): {}",
+                        rel.filename,
+                        e.message
+                    );
                     state
                         .cache
                         .set_json(
@@ -643,8 +731,9 @@ async fn prepare_play(
                                 source_label: String::new(),
                                 max_height: None,
                                 error: Some(e.message.clone()),
+                                failure_kind: Some(fkind),
                             },
-                            120,
+                            ttl,
                         )
                         .await;
                     last_playback_init_err = Some(e.message.clone());
@@ -658,37 +747,63 @@ async fn prepare_play(
             to_resolve = tombstoned;
         }
 
-        // Race non-tombstoned candidates in hedged waves (primary gets a 250ms head-start).
-        let mut cursor = 0usize;
+        // Host-aware hedged resolution: run parallel across distinct hosts, strictly
+        // sequential on PixelDrain (max_hedges = 1) to prevent self-inflicted 403 storms.
+        let mut remaining_resolve: Vec<_> = to_resolve;
         let mut inflight = tokio::task::JoinSet::new();
-        while cursor < to_resolve.len() || !inflight.is_empty() {
+        let mut inflight_hosts: std::collections::HashMap<crate::host_broker::HostKey, usize> =
+            std::collections::HashMap::new();
+
+        while !remaining_resolve.is_empty() || !inflight.is_empty() {
             if std::time::Instant::now() >= deadline {
                 inflight.abort_all();
                 last_err_msg = "Timed out trying playback mirrors (55s budget exceeded)".to_string();
                 break;
             }
-            while inflight.len() < FOURK_HEDGE_WIDTH && cursor < to_resolve.len() {
-                let (cand_idx, rel_key, reg, ck) = to_resolve[cursor].clone();
-                let is_hedge = cursor > 0;
-                cursor += 1;
+            let mut spawned_any = false;
+            while inflight.len() < FOURK_HEDGE_WIDTH {
+                let Some(pos) = remaining_resolve.iter().position(|(_, _, _, reg, _)| {
+                    let hk = crate::ranking::host_key_for_release(&reg.release, None);
+                    if saturated_hosts.contains(&hk) {
+                        return false;
+                    }
+                    let cap = broker.policy_for_host(&hk).max_hedges;
+                    inflight_hosts.get(&hk).copied().unwrap_or(0) < cap
+                }) else {
+                    // If all remaining candidates target saturated hosts, let any existing work finish first.
+                    break;
+                };
+                let (cand_idx, _score, rel_key, reg, ck) = remaining_resolve.remove(pos);
+                let hk = crate::ranking::host_key_for_release(&reg.release, None);
+                *inflight_hosts.entry(hk.clone()).or_insert(0) += 1;
+                let is_hedge = !inflight.is_empty();
                 let c = client.clone();
+                spawned_any = true;
                 inflight.spawn(async move {
                     if is_hedge {
                         tokio::time::sleep(std::time::Duration::from_millis(FOURK_HEDGE_DELAY_MS)).await;
                     }
                     let res = c.resolve_release(&reg.release, ResolutionIntent::Playback).await;
-                    (cand_idx, rel_key, reg, ck, res)
+                    (cand_idx, rel_key, reg, ck, hk, res)
                 });
+            }
+
+            if !spawned_any && inflight.is_empty() {
+                break;
             }
 
             let Some(joined) = inflight.join_next().await else {
                 break;
             };
-            let Ok((cand_idx, rel_key, reg, ck, resolve_res)) = joined else {
+            let Ok((cand_idx, rel_key, reg, ck, planned_hk, resolve_res)) = joined else {
                 continue;
             };
+            if let Some(cnt) = inflight_hosts.get_mut(&planned_hk) {
+                *cnt = cnt.saturating_sub(1);
+            }
             match resolve_res {
                 Ok(resolved) => {
+                    let resolved_hk = crate::host_broker::HostKey::from_url(&resolved.url);
                     state
                         .cache
                         .set_json(
@@ -700,10 +815,19 @@ async fn prepare_play(
                                 source_label: resolved.source_label.clone(),
                                 max_height: resolved.max_height,
                                 error: None,
+                                failure_kind: None,
                             },
                             FOURK_POSITIVE_CACHE_TTL_SECS,
                         )
                         .await;
+                    if saturated_hosts.contains(&resolved_hk) {
+                        continue;
+                    }
+                    // Stop any sibling in-flight hedges on the same host before reservoir init.
+                    if inflight_hosts.get(&resolved_hk).copied().unwrap_or(0) > 0 {
+                        inflight.abort_all();
+                        inflight_hosts.clear();
+                    }
                     let rel = &reg.release;
                     let seed = (
                         req.provider
@@ -714,7 +838,7 @@ async fn prepare_play(
                             .unwrap_or_else(|| reg.subject_id.clone()),
                         req.title.clone().unwrap_or_else(|| reg.title.clone()),
                     );
-                    let remaining_candidates = cursor < to_resolve.len() || !inflight.is_empty();
+                    let remaining_candidates = !remaining_resolve.is_empty() || !inflight.is_empty();
                     let target = ResolvedPlayTarget {
                         source_url: resolved.url,
                         headers: resolved.headers,
@@ -749,8 +873,17 @@ async fn prepare_play(
                             return Ok(Json(resp));
                         }
                         Err(e) => {
+                            let is_transient = e.code == "HOST_SATURATED"
+                                || e.message.to_ascii_lowercase().contains("timed out")
+                                || e.message.contains("max_concurrent_downloads");
+                            let (fkind, ttl) = if is_transient {
+                                saturated_hosts.insert(resolved_hk);
+                                (CacheFailureKind::TransientHost, FOURK_TRANSIENT_NEGATIVE_TTL_SECS)
+                            } else {
+                                (CacheFailureKind::Terminal, FOURK_TERMINAL_NEGATIVE_TTL_SECS)
+                            };
                             log::warn!(
-                                "4KHDHub candidate {} failed playback init: {}",
+                                "4KHDHub candidate {} failed playback init ({fkind:?}): {}",
                                 rel.filename,
                                 e.message
                             );
@@ -765,8 +898,9 @@ async fn prepare_play(
                                         source_label: String::new(),
                                         max_height: None,
                                         error: Some(e.message.clone()),
+                                        failure_kind: Some(fkind),
                                     },
-                                    120,
+                                    ttl,
                                 )
                                 .await;
                             last_playback_init_err = Some(e.message.clone());
@@ -787,8 +921,9 @@ async fn prepare_play(
                                 source_label: String::new(),
                                 max_height: None,
                                 error: Some(msg.clone()),
+                                failure_kind: Some(CacheFailureKind::Terminal),
                             },
-                            FOURK_NEGATIVE_CACHE_TTL_SECS,
+                            FOURK_TERMINAL_NEGATIVE_TTL_SECS,
                         )
                         .await;
                     last_err_msg = msg;

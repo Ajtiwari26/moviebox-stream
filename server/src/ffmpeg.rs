@@ -1025,11 +1025,18 @@ pub async fn create_or_restart_session(
     let mut fallback_audio = probe.is_none() && audio_tracks.is_empty();
     crate::thumbs::mark_playback_priority(&source_url, 25);
 
-    // Multi-connection sliding-window byte-range reservoir ("capacitor") for slow remote
-    // HTTP sources (e.g. PixelDrain per-connection throttle). Transparently falls back
-    // to direct URL when range requests are unsupported or file is small/local.
+    // Multi-connection sliding-window byte-range reservoir ("capacitor") routed through
+    // the global HostBroker. Never silently falls back to 0.27x direct streaming on
+    // transient host saturation (returns HostSaturated so playback.rs fails over cleanly).
     let reservoir = if !is_live_tv {
-        crate::reservoir::create_reservoir(&state.stream_http, &source_url, &headers, None).await
+        match crate::reservoir::attach_reservoir(&state.stream_http, &source_url, &headers, None)
+            .await
+        {
+            crate::reservoir::ReservoirAttach::Attached(handle) => Some(handle),
+            crate::reservoir::ReservoirAttach::DirectAllowed { .. } => None,
+            crate::reservoir::ReservoirAttach::HostSaturated(err)
+            | crate::reservoir::ReservoirAttach::UpstreamFatal(err) => return Err(err),
+        }
     } else {
         None
     };
@@ -1086,8 +1093,8 @@ pub async fn create_or_restart_session(
                 .map_err(|e| ApiError::internal(format!("Failed resetting HLS dir: {e}")))?;
             fallback_audio = false;
             let (mut retry_child, retry_stderr) = spawn_hls_ffmpeg(
-                &source_url,
-                &headers,
+                input_url,
+                input_headers,
                 &gen_dir,
                 can_copy_video,
                 &rungs,

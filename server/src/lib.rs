@@ -2,6 +2,8 @@ pub mod accounts;
 pub mod cache;
 pub mod ffmpeg;
 pub mod firestore;
+pub mod host_broker;
+pub mod ranking;
 pub mod relay;
 pub mod reservoir;
 pub mod routes;

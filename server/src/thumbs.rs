@@ -1396,10 +1396,9 @@ async fn generate_sprites_and_vtt(
     cmd.arg(&out_pattern);
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
-    let output = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+    let output = run_ffmpeg_with_host_lease(source_url, cmd, Duration::from_secs(180))
         .await
-        .map_err(|_| "Thumbnail extraction timed out".to_string())?
-        .map_err(|e| format!("Failed spawning ffmpeg for thumbnails: {e}"))?;
+        .map_err(|e| format!("ffmpeg thumbnail failed: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2052,10 +2051,9 @@ async fn extract_single_frame_jpeg_sized(
     .arg(&tmp_path);
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+    let output = run_ffmpeg_with_host_lease(source_url, cmd, Duration::from_secs(timeout_secs))
         .await
-        .map_err(|_| "Preview frame extraction timed out".to_string())?
-        .map_err(|e| format!("Failed spawning ffmpeg for preview frame: {e}"))?;
+        .map_err(|e| format!("Preview frame extraction failed: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2072,6 +2070,64 @@ async fn extract_single_frame_jpeg_sized(
         tmp_guard.disarm();
     }
     Ok(bytes)
+}
+
+async fn run_ffmpeg_with_host_lease(
+    source_url: &str,
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    if !source_url.starts_with("http://") && !source_url.starts_with("https://") {
+        return tokio::time::timeout(timeout, cmd.output())
+            .await
+            .map_err(|_| "timed out".to_string())?
+            .map_err(|e| format!("Failed spawning ffmpeg: {e}"));
+    }
+
+    let host_key = crate::host_broker::HostKey::from_url(source_url);
+    let lease = crate::host_broker::HostBroker::global()
+        .acquire(
+            &host_key,
+            crate::host_broker::FetchPriority::Thumbs,
+            Duration::from_secs(10),
+        )
+        .await?;
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning ffmpeg: {e}"))?;
+    let mut stderr = child.stderr.take();
+
+    let wait_res = tokio::select! {
+        _ = lease.cancel.cancelled() => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err("preempted by active playback".to_string());
+        }
+        res = tokio::time::timeout(timeout, child.wait()) => res,
+    };
+
+    let status = match wait_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(format!("Failed waiting on ffmpeg: {e}")),
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err("timed out".to_string());
+        }
+    };
+
+    let mut stderr_buf = Vec::new();
+    if let Some(ref mut err_io) = stderr {
+        use tokio::io::AsyncReadExt;
+        let _ = err_io.read_to_end(&mut stderr_buf).await;
+    }
+
+    Ok(std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr: stderr_buf,
+    })
 }
 
 async fn serve_thumb_frame(
