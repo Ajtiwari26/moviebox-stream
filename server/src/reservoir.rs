@@ -23,6 +23,21 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const BLOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BLOCK_RETRIES: u32 = 5;
 
+fn build_reservoir_http(fallback: &reqwest::Client) -> reqwest::Client {
+    // Dedicated HTTP/1.1 client with no gzip so byte-range offsets stay exact and
+    // match curl/ffmpeg behavior against strict hosts like PixelDrain.
+    moviebox_tui::net::http_client_builder_base()
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(12)
+        .build()
+        .unwrap_or_else(|_| fallback.clone())
+}
+
 type ReservoirRegistry = Arc<RwLock<HashMap<String, Arc<ReservoirCore>>>>;
 
 struct LoopbackServer {
@@ -282,7 +297,18 @@ async fn run_worker(core: Arc<ReservoirCore>) {
         };
 
         let status = resp.status();
+        let ver = resp.version();
         if status == StatusCode::NOT_FOUND || status == StatusCode::GONE || status == StatusCode::FORBIDDEN {
+            let body = tokio::time::timeout(Duration::from_secs(2), resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let snippet: String = body.chars().take(240).collect();
+            let clean_url = moviebox_tui::logging::sanitize_url(&core.url);
+            log::warn!(
+                "Reservoir {ver:?} HTTP {status} on block {idx} ({start}-{end}) url={clean_url} body={snippet}"
+            );
             core.record_failure(idx, true, format!("Upstream rejected range with HTTP {status}"));
             continue;
         }
@@ -401,7 +427,8 @@ pub async fn create_reservoir(
         return None;
     }
 
-    let mut probe_req = http.get(url).header(header::RANGE, "bytes=0-0");
+    let client = build_reservoir_http(http);
+    let mut probe_req = client.get(url).header(header::RANGE, "bytes=0-0");
     for (k, v) in headers {
         if let (Ok(name), Ok(val)) = (
             reqwest::header::HeaderName::from_bytes(k.as_bytes()),
@@ -425,9 +452,67 @@ pub async fn create_reservoir(
     if total_size < min_size.unwrap_or(MIN_RESERVOIR_FILE_SIZE) {
         return None;
     }
+    drop(resp);
+
+    // Pre-validate a real 2 MiB block fetch (block 0) before returning the handle so
+    // any upstream 403/hotlink block falls back transparently to direct URL instead of
+    // crashing FFmpeg on byte 0.
+    let block_size = DEFAULT_BLOCK_SIZE;
+    let b0_end = block_size.min(total_size).saturating_sub(1);
+    let b0_expected = (b0_end + 1) as usize;
+    let mut b0_req = client.get(url).header(header::RANGE, format!("bytes=0-{b0_end}"));
+    for (k, v) in headers {
+        if let (Ok(name), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(v),
+        ) {
+            b0_req = b0_req.header(name, val);
+        }
+    }
+    let b0_resp = tokio::time::timeout(Duration::from_secs(8), b0_req.send())
+        .await
+        .ok()?
+        .ok()?;
+    let b0_status = b0_resp.status();
+    if b0_status != StatusCode::PARTIAL_CONTENT && b0_status != StatusCode::OK {
+        let ver = b0_resp.version();
+        let body = tokio::time::timeout(Duration::from_secs(2), b0_resp.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let snippet: String = body.chars().take(240).collect();
+        log::warn!(
+            "Reservoir preflight block 0 failed ({ver:?} HTTP {b0_status}) url={} body={snippet}; falling back to direct URL",
+            moviebox_tui::logging::sanitize_url(url)
+        );
+        return None;
+    }
+    let mut b0_buf = BytesMut::with_capacity(b0_expected);
+    let mut b0_stream = b0_resp.bytes_stream();
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(8), b0_stream.next())
+        .await
+        .ok()
+        .flatten()
+    {
+        let Ok(chunk) = item else {
+            return None;
+        };
+        b0_buf.extend_from_slice(&chunk);
+        if b0_buf.len() >= b0_expected {
+            b0_buf.truncate(b0_expected);
+            break;
+        }
+    }
+    if b0_buf.len() < b0_expected {
+        log::warn!(
+            "Reservoir preflight block 0 short ({} < {b0_expected}); falling back to direct URL",
+            b0_buf.len()
+        );
+        return None;
+    }
 
     let srv = ensure_loopback_server().await?;
-    let block_size = DEFAULT_BLOCK_SIZE;
     let total_blocks = total_size.div_ceil(block_size);
     let mut pinned = HashSet::new();
     pinned.insert(0);
@@ -438,10 +523,13 @@ pub async fn create_reservoir(
         pinned.insert(total_blocks - 1);
     }
 
+    let mut initial_blocks = HashMap::new();
+    initial_blocks.insert(0, b0_buf.freeze());
+
     let concurrency = configured_concurrency();
     let window_blocks = configured_window_blocks();
     let core = Arc::new(ReservoirCore {
-        http: http.clone(),
+        http: client,
         url: url.to_string(),
         headers: headers.to_vec(),
         total_size,
@@ -449,7 +537,7 @@ pub async fn create_reservoir(
         total_blocks,
         window_blocks,
         pinned,
-        blocks: Mutex::new(HashMap::new()),
+        blocks: Mutex::new(initial_blocks),
         in_flight: Mutex::new(HashSet::new()),
         failed: Mutex::new(HashMap::new()),
         cursor_block: AtomicU64::new(0),

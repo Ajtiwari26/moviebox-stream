@@ -94,6 +94,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
   const [switchNotice, setSwitchNotice] = useState<string | null>(null);
   const [resumeOverrideSecs, setResumeOverrideSecs] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const lastSkipKeyRef = useRef<string>("");
   const activeSessionIdRef = useRef<string | null>(null);
   const routeGenRef = useRef(0);
   const switchNoticeTimerRef = useRef<number | null>(null);
@@ -239,27 +240,32 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
       }
 
       if (fastPrep) {
-        void titlePromise
-          .then(async (td) => {
-            if (cancelled) return;
-            const isSeriesBg = Boolean(
-              td.details.media_type.toLowerCase() === "series" || td.details.seasons.length > 0,
-            );
-            const effSeasonBg = isSeriesBg ? (seasonParam || td.details.seasons[0]?.number || 1) : 0;
-            const effEpisodeBg = isSeriesBg ? (episodeParam || 1) : 0;
-            const sibsBg = td.details.dubs.map((d) => d.subject_id).filter(Boolean);
+        // Defer background dub/streams refresh briefly so Shaka gets full bandwidth
+        // for manifest + init segments first (cuts Continue Watching startup latency).
+        window.setTimeout(() => {
+          if (cancelled) return;
+          void titlePromise
+            .then(async (td) => {
+              if (cancelled) return;
+              const isSeriesBg = Boolean(
+                td.details.media_type.toLowerCase() === "series" || td.details.seasons.length > 0,
+              );
+              const effSeasonBg = isSeriesBg ? (seasonParam || td.details.seasons[0]?.number || 1) : 0;
+              const effEpisodeBg = isSeriesBg ? (episodeParam || 1) : 0;
+              const sibsBg = td.details.dubs.map((d) => d.subject_id).filter(Boolean);
 
-            const streamRes = await api.getStreams(provider, id, {
-              season: effSeasonBg,
-              episode: effEpisodeBg,
-              siblingIds: sibsBg,
-              isSeries: isSeriesBg,
-            });
-            if (cancelled) return;
-            setAvailableStreams(rankStreams(streamRes.streams));
-            setExternalSubtitles(streamRes.subtitles);
-          })
-          .catch(() => undefined);
+              const streamRes = await api.getStreams(provider, id, {
+                season: effSeasonBg,
+                episode: effEpisodeBg,
+                siblingIds: sibsBg,
+                isSeries: isSeriesBg,
+              });
+              if (cancelled) return;
+              setAvailableStreams(rankStreams(streamRes.streams));
+              setExternalSubtitles(streamRes.subtitles);
+            })
+            .catch(() => undefined);
+        }, 1200);
         return;
       }
 
@@ -518,30 +524,36 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
   const effSeason = isSeries ? (seasonParam || details?.seasons[0]?.number || 1) : 0;
   const effEpisode = isSeries ? (episodeParam || 1) : 0;
 
-  // Non-blocking Knot Stage 1 skip-segments fetch (IntroDB / Cinemeta).
+  // Non-blocking Knot Stage 1 skip-segments fetch (deduped + deferred behind initial playback).
   useEffect(() => {
-    if (tvRelayKey || dlId) return;
-    const lookupTitle = details?.title ?? initialTitleParam;
+    if (tvRelayKey || dlId || loading) return;
+    const lookupTitle = (details?.title ?? initialTitleParam).trim();
     if (!lookupTitle && !id) return;
+    const skipKey = `${lookupTitle.toLowerCase()}|${id}|${isSeries ? effSeason : 0}|${isSeries ? effEpisode : 0}|${!isSeries}`;
+    if (lastSkipKeyRef.current === skipKey) return;
+    lastSkipKeyRef.current = skipKey;
     let cancelled = false;
-    api
-      .getSkipSegments({
-        title: lookupTitle || undefined,
-        subject_id: id || undefined,
-        season: isSeries ? effSeason : 0,
-        episode: isSeries ? effEpisode : 0,
-        is_movie: !isSeries,
-      })
-      .then((res) => {
-        if (!cancelled && Array.isArray(res.segments)) {
-          setSkipSegments(res.segments);
-        }
-      })
-      .catch(() => undefined);
+    const timer = window.setTimeout(() => {
+      api
+        .getSkipSegments({
+          title: lookupTitle || undefined,
+          subject_id: id || undefined,
+          season: isSeries ? effSeason : 0,
+          episode: isSeries ? effEpisode : 0,
+          is_movie: !isSeries,
+        })
+        .then((res) => {
+          if (!cancelled && Array.isArray(res.segments)) {
+            setSkipSegments(res.segments);
+          }
+        })
+        .catch(() => undefined);
+    }, 600);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [details?.title, dlId, effEpisode, effSeason, id, initialTitleParam, isSeries, tvRelayKey]);
+  }, [details?.title, dlId, effEpisode, effSeason, id, initialTitleParam, isSeries, loading, tvRelayKey]);
 
   const handleQueueDownload = useCallback(
     async (stream: StreamOption) => {
