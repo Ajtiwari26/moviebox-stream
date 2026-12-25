@@ -352,6 +352,20 @@ export const api = {
       keepalive: true,
     }).catch(() => undefined),
 
+  prewarmContinueWatching: (
+    items: Array<{
+      provider: string;
+      subject_id: string;
+      season?: number;
+      episode?: number;
+      is_series?: boolean;
+    }>,
+  ) =>
+    reqJson<{ queued: number }>("/api/play/prewarm", {
+      method: "POST",
+      body: JSON.stringify({ items: items.slice(0, 2) }),
+    }),
+
   getHistory: () => reqJson<HistoryResponse>("/api/history"),
 
   updateProgress: (payload: {

@@ -18,6 +18,27 @@ export function HomePage() {
     try {
       const res = await api.getHome();
       setData(res);
+      if (res.continue_watching.length > 0) {
+        try {
+          const lastWarm = Number(sessionStorage.getItem("mb:prewarm_at") ?? "0");
+          if (Date.now() - lastWarm > 5 * 60_000) {
+            sessionStorage.setItem("mb:prewarm_at", String(Date.now()));
+            void api
+              .prewarmContinueWatching(
+                res.continue_watching.slice(0, 2).map((item) => ({
+                  provider: item.provider,
+                  subject_id: item.id,
+                  season: item.season ?? 0,
+                  episode: item.episode ?? 0,
+                  is_series: item.media_type === "series",
+                })),
+              )
+              .catch(() => undefined);
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
     } catch (err) {
       setData({
         hero: null,

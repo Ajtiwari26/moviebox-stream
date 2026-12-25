@@ -26,12 +26,200 @@ use crate::thumbs::{ThumbJobSpec, register_thumb_source, start_progressive_thumb
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/play/prepare", post(prepare_play))
+        .route("/api/play/prewarm", post(prewarm_play))
+        .route("/api/internal/metrics", get(internal_metrics))
         .route("/api/skip-segments", get(get_skip_segments))
         .route("/api/player/{sid}/status", get(player_status))
         .route("/api/player/{sid}/seek", post(seek_player))
         .route("/api/player/{sid}", delete(stop_player))
         .route("/api/player/{sid}/{gen_seg}/{file}", get(serve_hls_file_gen))
         .route("/api/player/{sid}/{file}", get(serve_hls_file))
+}
+
+#[derive(Debug, Deserialize)]
+struct PrewarmItem {
+    provider: String,
+    subject_id: String,
+    season: Option<usize>,
+    episode: Option<usize>,
+    is_series: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrewarmRequest {
+    items: Vec<PrewarmItem>,
+}
+
+static PREWARM_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+
+fn prewarm_semaphore() -> Arc<tokio::sync::Semaphore> {
+    Arc::clone(PREWARM_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))))
+}
+
+async fn prewarm_play(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PrewarmRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let items: Vec<PrewarmItem> = req.items.into_iter().take(2).collect();
+    let queued = items.len();
+    for item in items {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let Ok(_permit) = prewarm_semaphore().try_acquire_owned() else {
+                return;
+            };
+            let provider = parse_provider(&item.provider);
+            let season = item.season.unwrap_or(0);
+            let episode = item.episode.unwrap_or(0);
+            let is_series = item.is_series.or_else(|| (season > 0 || episode > 0).then_some(true));
+            let Ok(loaded) = load_streams_cached(
+                &st,
+                provider,
+                &item.subject_id,
+                season,
+                episode,
+                &[],
+                is_series,
+            )
+            .await
+            else {
+                return;
+            };
+            if provider == ProviderKind::FourKHdHub {
+                let Some(client) = st.service.fourk_client.as_ref() else {
+                    return;
+                };
+                let broker = crate::host_broker::HostBroker::global();
+                let mut best: Option<(i32, crate::state::RegisteredRelease)> = None;
+                for s in loaded.streams.iter().take(8) {
+                    if let Some(reg) = st.release_registry.get(&s.release_key).await {
+                        let sc = crate::ranking::score_release(
+                            &reg.release,
+                            None,
+                            None,
+                            None,
+                            crate::ranking::QualityPref::Auto,
+                            broker,
+                        );
+                        if best.as_ref().is_none_or(|(b, _)| sc > *b) {
+                            best = Some((sc, reg));
+                        }
+                    }
+                }
+                if let Some((_, reg)) = best {
+                    let ck = fourk_resolve_cache_key(&reg.release);
+                    if st.cache.get_json::<CachedFourKResolve>(&ck).await.is_some() {
+                        return;
+                    }
+                    // Skip pre-resolving PixelDrain releases that compete with active playback.
+                    let hk = crate::ranking::host_key_for_release(&reg.release, None);
+                    if hk.is_pixeldrain() && broker.stats(&hk).active_count > 0 {
+                        return;
+                    }
+                    if let Ok(resolved) = client
+                        .resolve_release(&reg.release, ResolutionIntent::Playback)
+                        .await
+                    {
+                        st.cache
+                            .set_json(
+                                &ck,
+                                &CachedFourKResolve {
+                                    ok: true,
+                                    url: Some(resolved.url),
+                                    headers: resolved.headers,
+                                    source_label: resolved.source_label,
+                                    max_height: resolved.max_height,
+                                    error: None,
+                                    failure_kind: None,
+                                },
+                                FOURK_POSITIVE_CACHE_TTL_SECS,
+                            )
+                            .await;
+                    }
+                }
+            } else if let Some(first) = loaded.streams.first()
+                && let Some(reg) = st.release_registry.get(&first.release_key).await
+                && let Some(mirror) = reg.release.mirrors.first()
+            {
+                let url = mirror.resolver_url.as_str();
+                if crate::relay::is_manifest_stream_url(url)
+                    && crate::security::validate_outbound_url(url, st.allow_private_net)
+                        .await
+                        .is_ok()
+                {
+                    let mk = format!("manifest:{}", crate::cache::md5_hex(url));
+                    if st.cache.get_json::<serde_json::Value>(&mk).await.is_none() {
+                        let hk = crate::host_broker::HostKey::from_url(url);
+                        let norm_hdrs = crate::relay::normalize_stream_headers(
+                            reg.release.provider == ProviderKind::MovieBox,
+                            url,
+                            &mirror.headers,
+                        );
+                        if let Ok(_lease) = crate::host_broker::HostBroker::global()
+                            .acquire(
+                                &hk,
+                                crate::host_broker::FetchPriority::Prewarm,
+                                std::time::Duration::from_secs(3),
+                            )
+                            .await
+                        {
+                            let mut req = st.http.get(url);
+                            for (k, v) in &norm_hdrs {
+                                req = req.header(k.as_str(), v.as_str());
+                            }
+                            if let Ok(resp) = req.send().await
+                                && resp.status().is_success()
+                            {
+                                let final_url = resp.url().to_string();
+                                let ct = resp
+                                    .headers()
+                                    .get(header::CONTENT_TYPE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("application/dash+xml")
+                                    .to_string();
+                                if let Ok(text) = resp.text().await
+                                    && text.len() <= 2 * 1024 * 1024
+                                    && !text.to_ascii_lowercase().contains("type=\"dynamic\"")
+                                {
+                                    st.cache
+                                        .set_json(
+                                            &mk,
+                                            &serde_json::json!({
+                                                "ct": ct,
+                                                "final_url": final_url,
+                                                "raw_text": text,
+                                            }),
+                                            600,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "queued": queued })),
+    )
+}
+
+async fn internal_metrics(
+    axum::Extension(library): axum::Extension<Arc<Library>>,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if library.viewer {
+        return Err(ApiError::forbidden("Administrator access required"));
+    }
+    let active_transcodes = state.transcodes.read().await.len();
+    Ok(Json(serde_json::json!({
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+        "active_transcodes": active_transcodes,
+        "hosts": crate::host_broker::HostBroker::global().all_stats(),
+        "reservoir": crate::reservoir::runtime_stats(),
+    })))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

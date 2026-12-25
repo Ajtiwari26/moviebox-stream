@@ -54,6 +54,17 @@ struct DiskWriteJob {
     data: Bytes,
 }
 
+/// Return current global RAM/disk tier metrics for `/api/internal/metrics`.
+pub fn runtime_stats() -> serde_json::Value {
+    serde_json::json!({
+        "ram_bytes": GLOBAL_RAM_BYTES.load(Ordering::Acquire),
+        "ram_ceiling_bytes": GLOBAL_RAM_CEILING_BYTES,
+        "disk_cap_bytes": DISK_CACHE_HARD_CAP_BYTES,
+        "disk_trigger_bytes": DISK_CACHE_SWEEP_TRIGGER_BYTES,
+        "disk_root": DISK_CACHE_ROOT.get().map(|p| p.display().to_string()),
+    })
+}
+
 /// Configure the Tier-2 SSD cache directory (`/data/cache/reservoir` inside Docker).
 pub fn configure_disk_cache_root(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
