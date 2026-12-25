@@ -1029,8 +1029,14 @@ pub async fn create_or_restart_session(
     // the global HostBroker. Never silently falls back to 0.27x direct streaming on
     // transient host saturation (returns HostSaturated so playback.rs fails over cleanly).
     let reservoir = if !is_live_tv {
-        match crate::reservoir::attach_reservoir(&state.stream_http, &source_url, &headers, None)
-            .await
+        match crate::reservoir::attach_reservoir(
+            &state.stream_http,
+            &source_url,
+            &headers,
+            None,
+            Some(Arc::clone(&state.cache)),
+        )
+        .await
         {
             crate::reservoir::ReservoirAttach::Attached(handle) => Some(handle),
             crate::reservoir::ReservoirAttach::DirectAllowed { .. } => None,
@@ -1057,6 +1063,7 @@ pub async fn create_or_restart_session(
         is_live_tv,
         fallback_audio,
         InputProfile::Initial,
+        false,
     )
     .await?;
 
@@ -1067,6 +1074,7 @@ pub async fn create_or_restart_session(
         &stderr_tail,
         init_timeout,
         expect_audio,
+        None,
         None,
         None,
     )
@@ -1104,6 +1112,7 @@ pub async fn create_or_restart_session(
                 is_live_tv,
                 fallback_audio,
                 InputProfile::ConservativeRetry,
+                false,
             )
             .await?;
             if let Err(err) = wait_for_hls_ready(
@@ -1112,6 +1121,7 @@ pub async fn create_or_restart_session(
                 &retry_stderr,
                 init_timeout,
                 false,
+                None,
                 None,
                 None,
             )
@@ -1148,6 +1158,8 @@ pub async fn create_or_restart_session(
         last_access: Mutex::new(Instant::now()),
         child: Mutex::new(Some(child)),
         seek_lock: tokio::sync::Mutex::new(()),
+        seek_cancel: Mutex::new(crate::host_broker::CancellationToken::new()),
+        active_seek_epoch: AtomicU64::new(0),
         current_generation: AtomicU64::new(initial_gen),
         is_live_tv,
         processing_mode,
@@ -1189,6 +1201,7 @@ async fn has_ready_hls_files(gen_dir: &Path, expect_audio: bool) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wait_for_hls_ready(
     gen_dir: &Path,
     child: &mut tokio::process::Child,
@@ -1197,11 +1210,12 @@ async fn wait_for_hls_ready(
     expect_audio: bool,
     session_id: Option<&str>,
     seek_epoch: Option<u64>,
+    cancel: Option<&crate::host_broker::CancellationToken>,
 ) -> Result<(), ApiError> {
     let deadline = Instant::now() + max_wait;
     loop {
-        if let Some(sid) = session_id
-            && is_seek_superseded(sid, seek_epoch)
+        if cancel.is_some_and(|c| c.is_cancelled())
+            || session_id.is_some_and(|sid| is_seek_superseded(sid, seek_epoch))
         {
             return Err(ApiError {
                 status: axum::http::StatusCode::CONFLICT,
@@ -1275,12 +1289,28 @@ pub async fn seek_session(
     }
 
     if let Some(ep) = seek_epoch {
+        let prev = existing.active_seek_epoch.fetch_max(ep, Ordering::AcqRel);
+        if ep < prev {
+            return Err(ApiError {
+                status: axum::http::StatusCode::CONFLICT,
+                code: "SEEK_SUPERSEDED",
+                message: "Seek superseded by newer request".to_string(),
+            });
+        }
         record_seek_epoch(session_id, ep);
+    }
+
+    // Cancel any prior in-flight seek BEFORE waiting on seek_lock so rapid timeline
+    // scrubbing aborts the superseded FFmpeg/reservoir wait in milliseconds.
+    let this_seek_cancel = crate::host_broker::CancellationToken::new();
+    if let Ok(mut guard) = existing.seek_cancel.lock() {
+        let prev_cancel = std::mem::replace(&mut *guard, this_seek_cancel.clone());
+        prev_cancel.cancel();
     }
 
     let _seek_guard = existing.seek_lock.lock().await;
 
-    if is_seek_superseded(session_id, seek_epoch) {
+    if this_seek_cancel.is_cancelled() || is_seek_superseded(session_id, seek_epoch) {
         return Err(ApiError {
             status: axum::http::StatusCode::CONFLICT,
             code: "SEEK_SUPERSEDED",
@@ -1305,6 +1335,14 @@ pub async fn seek_session(
             action: "local",
         });
     }
+
+    // Pre-position Reservoir v2 cursor + demand block (using parsed MKV Cues when available).
+    // Snap FFmpeg -ss to the keyframe PTS when within 2.5s to avoid wasted pre-roll decode.
+    let snapped_start = existing
+        .reservoir
+        .as_ref()
+        .and_then(|r| r.prime_seek_target(start, existing.duration_secs));
+    let effective_start = snapped_start.unwrap_or(start).max(0.0);
 
     let current_gen = active_generation(&existing);
     let next_gen = current_gen.saturating_add(1);
@@ -1362,10 +1400,11 @@ pub async fn seek_session(
         &seek_rungs,
         &existing.audio_tracks,
         &existing.subtitle_tracks,
-        start,
+        effective_start,
         false,
         false,
         primary_profile,
+        true,
     )
     .await
     {
@@ -1384,6 +1423,7 @@ pub async fn seek_session(
         expect_audio,
         Some(session_id),
         seek_epoch,
+        Some(&this_seek_cancel),
     )
     .await;
 
@@ -1402,17 +1442,18 @@ pub async fn seek_session(
                 ApiError::internal(format!("Failed resetting HLS generation dir: {e}"))
             })?;
             let (mut retry_child, retry_stderr) = spawn_hls_ffmpeg(
-                &existing.source_url,
-                &existing.headers,
+                seek_input_url,
+                seek_input_headers,
                 &next_dir,
                 existing.can_copy_video,
                 &seek_rungs,
                 &existing.audio_tracks,
                 &existing.subtitle_tracks,
-                start,
+                effective_start,
                 false,
                 false,
                 InputProfile::ConservativeRetry,
+                true,
             )
             .await?;
             let remaining = total_budget.saturating_sub(deadline_start.elapsed());
@@ -1424,6 +1465,7 @@ pub async fn seek_session(
                 expect_audio,
                 Some(session_id),
                 seek_epoch,
+                Some(&this_seek_cancel),
             )
             .await
             {
@@ -1441,7 +1483,7 @@ pub async fn seek_session(
     };
 
     if let Ok(mut off) = existing.start_offset_secs.lock() {
-        *off = start;
+        *off = effective_start;
     }
     if let Ok(mut ch) = existing.child.lock() {
         *ch = Some(new_child);
@@ -1460,9 +1502,9 @@ pub async fn seek_session(
     Ok(SeekOutcome {
         session: existing,
         generation: next_gen,
-        effective_start_secs: start,
-        generated_until_secs: start + 1.0,
-        target_relative_secs: 0.0,
+        effective_start_secs: effective_start,
+        generated_until_secs: effective_start + 1.0,
+        target_relative_secs: (start - effective_start).max(0.0),
         action: "restart",
     })
 }
@@ -1502,6 +1544,7 @@ async fn spawn_hls_ffmpeg(
     is_live_tv: bool,
     fallback_audio: bool,
     profile: InputProfile,
+    is_fast_seek: bool,
 ) -> Result<(tokio::process::Child, Arc<Mutex<String>>), ApiError> {
     let use_max_retries = supports_reconnect_max_retries().await;
     let mut cmd = Command::new("ffmpeg");
@@ -1616,28 +1659,55 @@ async fn spawn_hls_ffmpeg(
                         "veryfast".to_string()
                     }
                 });
-            // Keep CABAC + B-frames enabled (no -tune zerolatency) for noticeably sharper
-            // 1080p per bit, with a small 10-frame lookahead to keep startup snappy.
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                &preset,
-                "-pix_fmt",
-                "yuv420p",
-                "-bf",
-                "2",
-                "-rc-lookahead",
-                "10",
-                "-g",
-                "60",
-                "-sc_threshold",
-                "0",
-                "-forced-idr",
-                "1",
-                "-force_key_frames",
-                "expr:gte(t,n_forced*1)",
-            ]);
+            if is_fast_seek {
+                // Fast-start seek emits segment 0 immediately with zero lookahead/B-frame
+                // buffering while keeping exact aligned fMP4 format for Shaka compatibility.
+                cmd.args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    &preset,
+                    "-tune",
+                    "zerolatency",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-bf",
+                    "0",
+                    "-rc-lookahead",
+                    "0",
+                    "-g",
+                    "60",
+                    "-sc_threshold",
+                    "0",
+                    "-forced-idr",
+                    "1",
+                    "-force_key_frames",
+                    "expr:gte(t,n_forced*1)",
+                ]);
+            } else {
+                // Keep CABAC + B-frames enabled (no -tune zerolatency) for noticeably sharper
+                // 1080p per bit, with a small 10-frame lookahead to keep startup snappy.
+                cmd.args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    &preset,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-bf",
+                    "2",
+                    "-rc-lookahead",
+                    "10",
+                    "-g",
+                    "60",
+                    "-sc_threshold",
+                    "0",
+                    "-forced-idr",
+                    "1",
+                    "-force_key_frames",
+                    "expr:gte(t,n_forced*1)",
+                ]);
+            }
         }
         for (i, rung) in active_rungs.iter().enumerate() {
             cmd.arg(format!("-b:v:{i}"))
@@ -2146,6 +2216,7 @@ mod tests {
             false,
             false,
             InputProfile::Initial,
+            false,
         )
         .await
         .expect("hls spawn");

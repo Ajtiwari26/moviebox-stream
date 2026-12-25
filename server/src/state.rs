@@ -559,6 +559,8 @@ pub struct TranscodeSession {
     pub last_access: Mutex<Instant>,
     pub child: Mutex<Option<tokio::process::Child>>,
     pub seek_lock: tokio::sync::Mutex<()>,
+    pub seek_cancel: Mutex<crate::host_broker::CancellationToken>,
+    pub active_seek_epoch: std::sync::atomic::AtomicU64,
     pub reservoir: Option<Arc<crate::reservoir::ReservoirHandle>>,
 }
 
@@ -931,6 +933,7 @@ impl AppState {
         let (thumb_tx, _) = broadcast::channel(64);
 
         let dl_dir = moviebox_tui::service::resolve_download_dir(None);
+        crate::reservoir::configure_disk_cache_root(&paths.cache_dir.join("reservoir"));
         let cache = Arc::new(crate::cache::CacheLayer::new(&paths.cache_dir));
         let state = Arc::new(Self {
             service: MovieBoxService::new(),

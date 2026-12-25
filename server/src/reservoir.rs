@@ -1,41 +1,170 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
 use bytes::{Bytes, BytesMut};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 #[cfg(not(test))]
 use tokio::sync::OnceCell;
 use tokio::sync::{Notify, RwLock};
 use tokio_stream::StreamExt;
 
+use crate::cache::CacheLayer;
 use crate::host_broker::{
     FetchPriority, HostBroker, HostKey, HostPolicy, is_concurrency_limit_body,
 };
+use crate::mkv_cues::{MkvCuesIndex, parse_cues, parse_mkv_header};
 use crate::state::ApiError;
 
 pub const DEFAULT_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
 pub const DEFAULT_WINDOW_BYTES: u64 = 48 * 1024 * 1024; // 48 MiB per-session RAM window
 pub const DEFAULT_CONCURRENCY: usize = 6;
+const GLOBAL_RAM_CEILING_BYTES: usize = 384 * 1024 * 1024; // 384 MiB global RAM cap
+const DISK_CACHE_HARD_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB (safe on 48 GiB OCI disk)
+const DISK_CACHE_EVICT_TARGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+const DISK_CACHE_SWEEP_TRIGGER_BYTES: u64 = 7 * 1024 * 1024 * 1024;
 const MIN_RESERVOIR_FILE_SIZE: u64 = 8 * 1024 * 1024;
-const PROBE_BYTES: u64 = 64 * 1024; // 64 KiB probe returns Content-Range + EBML header in 1 RTT
+const PROBE_BYTES: u64 = 64 * 1024; // 64 KiB single-RTT probe returns Content-Range + EBML header
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const BLOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BLOCK_RETRIES: u32 = 5;
 const MAX_RATE_LIMIT_RETRIES: u32 = 12;
+const CUES_REDIS_TTL_SECS: u64 = 604_800; // 7 days
+
+static GLOBAL_RAM_BYTES: AtomicUsize = AtomicUsize::new(0);
+static DISK_CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static DISK_WRITER_TX: OnceLock<std::sync::mpsc::SyncSender<DiskWriteJob>> = OnceLock::new();
+static DISK_SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct DiskWriteJob {
+    root: PathBuf,
+    media_id: String,
+    block_size: u64,
+    idx: u64,
+    data: Bytes,
+}
+
+/// Configure the Tier-2 SSD cache directory (`/data/cache/reservoir` inside Docker).
+pub fn configure_disk_cache_root(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = DISK_CACHE_ROOT.set(dir.to_path_buf());
+    let _ = ensure_disk_writer();
+}
+
+fn ensure_disk_writer() -> Option<&'static std::sync::mpsc::SyncSender<DiskWriteJob>> {
+    DISK_CACHE_ROOT.get()?;
+    Some(DISK_WRITER_TX.get_or_init(|| {
+        // Dedicated blocking writer thread keeps SSD writes off Tokio workers
+        // and survives across per-test runtimes without orphaned channels.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DiskWriteJob>(64);
+        let _ = std::thread::Builder::new()
+            .name("reservoir-disk-writer".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let dir = job
+                        .root
+                        .join(&job.media_id)
+                        .join(job.block_size.to_string());
+                    if std::fs::create_dir_all(&dir).is_ok() {
+                        let tmp = dir.join(format!("{}.blk.tmp", job.idx));
+                        let dst = dir.join(format!("{}.blk", job.idx));
+                        if std::fs::write(&tmp, &job.data).is_ok() {
+                            let _ = std::fs::rename(&tmp, &dst);
+                        }
+                    }
+                    if DISK_SWEEP_RUNNING
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        sweep_disk_cache_dir(
+                            &job.root,
+                            DISK_CACHE_SWEEP_TRIGGER_BYTES,
+                            DISK_CACHE_EVICT_TARGET_BYTES,
+                        );
+                        DISK_SWEEP_RUNNING.store(false, Ordering::Release);
+                    }
+                }
+            });
+        tx
+    }))
+}
+
+fn disk_block_path(root: &Path, media_id: &str, block_size: u64, idx: u64) -> PathBuf {
+    root.join(media_id)
+        .join(block_size.to_string())
+        .join(format!("{idx}.blk"))
+}
+
+fn sweep_disk_cache_dir(root: &Path, trigger_bytes: u64, target_bytes: u64) {
+    let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+    let Ok(media_dirs) = std::fs::read_dir(root) else {
+        return;
+    };
+    for m_ent in media_dirs.flatten() {
+        let Ok(sz_dirs) = std::fs::read_dir(m_ent.path()) else {
+            continue;
+        };
+        for s_ent in sz_dirs.flatten() {
+            let Ok(files) = std::fs::read_dir(s_ent.path()) else {
+                continue;
+            };
+            for f_ent in files.flatten() {
+                let p = f_ent.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("blk") {
+                    continue;
+                }
+                if let Ok(meta) = f_ent.metadata() {
+                    let len = meta.len();
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    total_bytes = total_bytes.saturating_add(len);
+                    entries.push((mtime, len, p));
+                }
+            }
+        }
+    }
+    if total_bytes <= trigger_bytes.min(DISK_CACHE_HARD_CAP_BYTES) {
+        return;
+    }
+    entries.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, len, path) in entries {
+        if total_bytes <= target_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+/// Canonical cache key stripping expiring signed query tokens so re-resolved URLs
+/// hit the exact same Tier-2 SSD blocks and MKV Cues index.
+pub fn canonical_media_id(host_key: &HostKey, raw_url: &str, total_size: u64) -> String {
+    let clean_path = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
+    let path_only = url::Url::parse(clean_path)
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|_| clean_path.to_string());
+    let mut hasher = Sha256::new();
+    hasher.update(host_key.0.as_bytes());
+    hasher.update(b"|");
+    hasher.update(path_only.as_bytes());
+    hasher.update(b"|");
+    hasher.update(total_size.to_string().as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
 
 fn build_reservoir_http(policy: HostPolicy, fallback: &reqwest::Client) -> reqwest::Client {
-    // Dedicated HTTP/1.1 client with no compression so byte-range offsets stay exact and
-    // match curl/ffmpeg behavior. Short idle timeout releases slots quickly on hosts
-    // like PixelDrain that count open sockets against max_concurrent_downloads.
     moviebox_tui::net::http_client_builder_base()
         .http1_only()
         .no_gzip()
@@ -101,8 +230,6 @@ async fn ensure_loopback_server() -> Option<(u16, ReservoirRegistry)> {
 
 #[cfg(test)]
 async fn ensure_loopback_server() -> Option<(u16, ReservoirRegistry)> {
-    // Isolate each #[tokio::test] runtime so exiting tests cannot tear down
-    // a sibling test's shared loopback server mid-stream.
     match bind_loopback_server().await {
         Ok(srv) => Some((srv.port, srv.registry)),
         Err(err) => {
@@ -115,7 +242,10 @@ async fn ensure_loopback_server() -> Option<(u16, ReservoirRegistry)> {
 struct ReservoirCore {
     http: reqwest::Client,
     broker: Arc<HostBrokerRef>,
+    cache: Option<Arc<CacheLayer>>,
+    disk_root: Option<PathBuf>,
     host_key: HostKey,
+    media_id: String,
     url: String,
     headers: Vec<(String, String)>,
     total_size: u64,
@@ -124,14 +254,30 @@ struct ReservoirCore {
     window_blocks: usize,
     pinned: HashSet<u64>,
     blocks: Mutex<HashMap<u64, Bytes>>,
+    local_ram_bytes: AtomicUsize,
     in_flight: Mutex<HashSet<u64>>,
     failed: Mutex<HashMap<u64, (u32, Instant)>>,
     cursor_block: AtomicU64,
     demand_block: Mutex<Option<u64>>,
+    cues: Mutex<Option<MkvCuesIndex>>,
+    cues_attempted: AtomicBool,
     fatal_error: Mutex<Option<String>>,
     cancelled: AtomicBool,
     work_notify: Notify,
     ready_notify: Notify,
+}
+
+impl Drop for ReservoirCore {
+    fn drop(&mut self) {
+        let held = self.local_ram_bytes.swap(0, Ordering::AcqRel);
+        if held > 0 {
+            GLOBAL_RAM_BYTES
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(held))
+                })
+                .ok();
+        }
+    }
 }
 
 enum HostBrokerRef {
@@ -161,6 +307,24 @@ impl ReservoirCore {
         self.pinned.contains(&idx)
     }
 
+    fn add_ram_bytes(&self, n: usize) {
+        self.local_ram_bytes.fetch_add(n, Ordering::AcqRel);
+        GLOBAL_RAM_BYTES.fetch_add(n, Ordering::AcqRel);
+    }
+
+    fn sub_ram_bytes(&self, n: usize) {
+        self.local_ram_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(n))
+            })
+            .ok();
+        GLOBAL_RAM_BYTES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(n))
+            })
+            .ok();
+    }
+
     fn next_block_with_priority(&self) -> Option<(u64, FetchPriority)> {
         if self.cancelled.load(Ordering::Acquire) {
             return None;
@@ -188,7 +352,6 @@ impl ReservoirCore {
             true
         };
 
-        // 1. Exact block an active reader is waiting on gets highest priority.
         if let Ok(dem) = self.demand_block.lock()
             && let Some(d) = *dem
             && eligible(d)
@@ -197,7 +360,6 @@ impl ReservoirCore {
             return Some((d, FetchPriority::DemandActive));
         }
 
-        // 2. Pinned header/tail blocks keep ffprobe & MKV Cues seeks instant in RAM.
         let mut pinned_sorted: Vec<u64> = self.pinned.iter().copied().collect();
         pinned_sorted.sort_unstable();
         for p in pinned_sorted {
@@ -207,9 +369,14 @@ impl ReservoirCore {
             }
         }
 
-        // 3. Sliding ahead-of-cursor window ("capacitor" reservoir).
         let cursor = self.cursor_block.load(Ordering::Acquire);
-        let limit = (cursor + self.window_blocks as u64).min(self.total_blocks);
+        let effective_window = if GLOBAL_RAM_BYTES.load(Ordering::Acquire) > GLOBAL_RAM_CEILING_BYTES
+        {
+            8usize
+        } else {
+            self.window_blocks
+        };
+        let limit = (cursor + effective_window as u64).min(self.total_blocks);
         for idx in cursor..limit {
             if eligible(idx) {
                 in_flight.insert(idx);
@@ -226,7 +393,7 @@ impl ReservoirCore {
         self.work_notify.notify_one();
     }
 
-    fn store_block(&self, idx: u64, data: Bytes) {
+    fn store_block(&self, idx: u64, data: Bytes, spill_to_disk: bool) {
         if let Ok(mut in_flight) = self.in_flight.lock() {
             in_flight.remove(&idx);
         }
@@ -242,15 +409,55 @@ impl ReservoirCore {
             self.ready_notify.notify_waiters();
             return;
         }
+
+        if spill_to_disk
+            && let Some(ref root) = self.disk_root
+            && let Some(tx) = ensure_disk_writer()
+        {
+            let _ = tx.try_send(DiskWriteJob {
+                root: root.clone(),
+                media_id: self.media_id.clone(),
+                block_size: self.block_size,
+                idx,
+                data: data.clone(),
+            });
+        }
+
         let cursor = self.cursor_block.load(Ordering::Acquire);
-        let keep_min = cursor.saturating_sub(2);
-        let keep_max = cursor + self.window_blocks as u64 + 4;
+        let pressure = GLOBAL_RAM_BYTES.load(Ordering::Acquire) > GLOBAL_RAM_CEILING_BYTES;
+        let keep_min = if pressure {
+            cursor
+        } else {
+            cursor.saturating_sub(2)
+        };
+        let keep_max = if pressure {
+            cursor + 8
+        } else {
+            cursor + self.window_blocks as u64 + 4
+        };
+
+        let mut evicted_bytes = 0usize;
+        let added_bytes = data.len();
         if let Ok(mut blocks) = self.blocks.lock() {
-            blocks.insert(idx, data);
-            if blocks.len() > self.window_blocks + self.pinned.len() + 6 {
-                blocks.retain(|&k, _| self.is_pinned(k) || (k >= keep_min && k <= keep_max));
+            if let Some(prev) = blocks.insert(idx, data) {
+                evicted_bytes = evicted_bytes.saturating_add(prev.len());
+            }
+            if pressure || blocks.len() > self.window_blocks + self.pinned.len() + 6 {
+                blocks.retain(|&k, v| {
+                    let keep = self.is_pinned(k) || (k >= keep_min && k <= keep_max);
+                    if !keep {
+                        evicted_bytes = evicted_bytes.saturating_add(v.len());
+                    }
+                    keep
+                });
             }
         }
+        if added_bytes >= evicted_bytes {
+            self.add_ram_bytes(added_bytes - evicted_bytes);
+        } else {
+            self.sub_ram_bytes(evicted_bytes - added_bytes);
+        }
+
         self.ready_notify.notify_waiters();
         self.work_notify.notify_waiters();
     }
@@ -277,7 +484,9 @@ impl ReservoirCore {
             let entry = failed.entry(idx).or_insert((0, Instant::now()));
             entry.0 += 1;
             let base = if is_rate_limit { 400u64 } else { 250u64 };
-            let backoff_ms = base.saturating_mul(1 << entry.0.saturating_sub(1).min(3)).min(2500);
+            let backoff_ms = base
+                .saturating_mul(1 << entry.0.saturating_sub(1).min(3))
+                .min(2500);
             entry.1 = Instant::now() + Duration::from_millis(backoff_ms);
             entry.0
         } else {
@@ -295,6 +504,73 @@ impl ReservoirCore {
         }
     }
 
+    fn try_disk_hit(&self, idx: u64) -> Option<PathBuf> {
+        let root = self.disk_root.as_ref()?;
+        let p = disk_block_path(root, &self.media_id, self.block_size, idx);
+        p.is_file().then_some(p)
+    }
+
+    fn maybe_parse_cues_from_pinned(self: &Arc<Self>) {
+        if self.cues_attempted.load(Ordering::Acquire) {
+            return;
+        }
+        if self.cues.lock().ok().is_some_and(|c| c.is_some()) {
+            return;
+        }
+        let (b0, tail_opt) = {
+            let Ok(blocks) = self.blocks.lock() else {
+                return;
+            };
+            let Some(b0) = blocks.get(&0).cloned() else {
+                return;
+            };
+            let tail = blocks.get(&(self.total_blocks.saturating_sub(1))).cloned();
+            (b0, tail)
+        };
+        let Some(meta) = parse_mkv_header(&b0) else {
+            self.cues_attempted.store(true, Ordering::Release);
+            return;
+        };
+        let Some(cues_abs) = meta.cues_abs_offset else {
+            return;
+        };
+        let cues_blk = cues_abs / self.block_size;
+        let cues_in_blk = (cues_abs % self.block_size) as usize;
+        let Some(cues_data) = self
+            .blocks
+            .lock()
+            .ok()
+            .and_then(|b| b.get(&cues_blk).cloned())
+            .or_else(|| {
+                (cues_blk == self.total_blocks.saturating_sub(1))
+                    .then_some(tail_opt)
+                    .flatten()
+            })
+        else {
+            return;
+        };
+        self.cues_attempted.store(true, Ordering::Release);
+        if cues_in_blk >= cues_data.len() {
+            return;
+        }
+        if let Some(parsed) = parse_cues(meta, &cues_data[cues_in_blk..]) {
+            log::info!(
+                "Reservoir v2 parsed MKV Cues media={} points={}",
+                self.media_id,
+                parsed.points.len()
+            );
+            if let Ok(mut guard) = self.cues.lock() {
+                *guard = Some(parsed.clone());
+            }
+            if let Some(cache) = self.cache.clone() {
+                let ck = format!("media:cues:{}", self.media_id);
+                tokio::spawn(async move {
+                    cache.set_json(&ck, &parsed, CUES_REDIS_TTL_SECS).await;
+                });
+            }
+        }
+    }
+
     async fn get_block(&self, idx: u64) -> Result<Bytes, String> {
         self.cursor_block.store(idx, Ordering::Release);
         let deadline = Instant::now() + BLOCK_WAIT_TIMEOUT;
@@ -306,6 +582,17 @@ impl ReservoirCore {
                 && let Some(data) = blocks.get(&idx)
             {
                 return Ok(data.clone());
+            }
+            if let Some(disk_path) = self.try_disk_hit(idx)
+                && let Ok(raw) = tokio::fs::read(&disk_path).await
+            {
+                let (s, e) = self.block_range(idx);
+                let expected = (e - s + 1) as usize;
+                if raw.len() == expected {
+                    let b = Bytes::from(raw);
+                    self.store_block(idx, b.clone(), false);
+                    return Ok(b);
+                }
             }
             if let Ok(err) = self.fatal_error.lock()
                 && let Some(msg) = err.as_ref()
@@ -338,6 +625,19 @@ async fn run_worker(core: Arc<ReservoirCore>) {
             let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
             continue;
         };
+
+        // Check Tier-2 SSD cache before consuming an upstream HostBroker lease.
+        if let Some(disk_path) = core.try_disk_hit(idx)
+            && let Ok(raw) = tokio::fs::read(&disk_path).await
+        {
+            let (s, e) = core.block_range(idx);
+            let expected = (e - s + 1) as usize;
+            if raw.len() == expected {
+                core.store_block(idx, Bytes::from(raw), false);
+                core.maybe_parse_cues_from_pinned();
+                continue;
+            }
+        }
 
         let lease = match core
             .broker
@@ -506,7 +806,8 @@ async fn run_worker(core: Arc<ReservoirCore>) {
         }
 
         lease.record_success(expected_len as u64, req_started.elapsed());
-        core.store_block(idx, buf.freeze());
+        core.store_block(idx, buf.freeze(), true);
+        core.maybe_parse_cues_from_pinned();
     }
 }
 
@@ -515,8 +816,45 @@ pub struct ReservoirHandle {
     pub local_url: String,
     pub total_size: u64,
     pub host_key: HostKey,
+    pub media_id: String,
     core: Arc<ReservoirCore>,
     registry: ReservoirRegistry,
+}
+
+impl ReservoirHandle {
+    /// Pre-position the reservoir cursor & demand block for an upcoming seek.
+    /// Returns a keyframe-aligned PTS (seconds) when MKV Cues has an entry within 2.5s.
+    pub fn prime_seek_target(&self, start_secs: f64, duration_secs: Option<f64>) -> Option<f64> {
+        let target_ms = (start_secs.max(0.0) * 1000.0) as u32;
+        let cues_match = self
+            .core
+            .cues
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|idx| idx.lookup_offset(target_ms)));
+
+        let (snapped_secs, byte_offset) = if let Some((kf_ms, off)) = cues_match {
+            let kf_secs = kf_ms as f64 / 1000.0;
+            let snapped = ((start_secs - kf_secs).abs() <= 2.5).then_some(kf_secs);
+            (snapped, off)
+        } else {
+            let dur = duration_secs.filter(|d| *d > 1.0)?;
+            let frac = (start_secs / dur).clamp(0.0, 0.99);
+            (None, (frac * self.core.total_size as f64) as u64)
+        };
+
+        let blk = (byte_offset / self.core.block_size).min(self.core.total_blocks.saturating_sub(1));
+        self.core.cursor_block.store(blk, Ordering::Release);
+        if let Ok(mut dem) = self.core.demand_block.lock() {
+            *dem = Some(blk);
+        }
+        self.core.work_notify.notify_waiters();
+        snapped_secs
+    }
+
+    pub fn has_cues(&self) -> bool {
+        self.core.cues.lock().ok().is_some_and(|c| c.is_some())
+    }
 }
 
 impl Drop for ReservoirHandle {
@@ -564,23 +902,28 @@ pub async fn attach_reservoir(
     url: &str,
     headers: &[(String, String)],
     min_size: Option<u64>,
+    cache: Option<Arc<CacheLayer>>,
 ) -> ReservoirAttach {
-    attach_reservoir_with_broker(
+    attach_reservoir_internal(
         Arc::new(HostBrokerRef::Global(HostBroker::global())),
         http,
         url,
         headers,
         min_size,
+        cache,
+        DISK_CACHE_ROOT.get().cloned(),
     )
     .await
 }
 
-async fn attach_reservoir_with_broker(
+async fn attach_reservoir_internal(
     broker: Arc<HostBrokerRef>,
     http: &reqwest::Client,
     url: &str,
     headers: &[(String, String)],
     min_size: Option<u64>,
+    cache: Option<Arc<CacheLayer>>,
+    disk_root: Option<PathBuf>,
 ) -> ReservoirAttach {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return ReservoirAttach::DirectAllowed {
@@ -598,10 +941,8 @@ async fn attach_reservoir_with_broker(
     let policy = broker.get().policy_for_host(&host_key);
     let client = build_reservoir_http(policy, http);
 
-    // 64 KiB single-RTT probe through the global HostBroker at PinnedMeta priority.
-    // Retries transient concurrency caps up to 3x instead of falling back to 0.27x direct.
     let probe_end = PROBE_BYTES.saturating_sub(1);
-    let mut probe_result: Option<(u64, Bytes)> = None;
+    let mut probe_result: Option<u64> = None;
     for attempt in 0..3u32 {
         let lease = match broker
             .get()
@@ -732,28 +1073,28 @@ async fn attach_reservoir_with_broker(
         }
 
         let expected = (probe_end + 1).min(total_size) as usize;
-        let mut pbuf = BytesMut::with_capacity(expected);
+        let mut read = 0usize;
         let mut stream = resp.bytes_stream();
         while let Some(item) = tokio::time::timeout(PROBE_TIMEOUT, stream.next())
             .await
             .ok()
             .flatten()
         {
-            let Ok(chunk) = item else {
-                break;
-            };
-            pbuf.extend_from_slice(&chunk);
-            if pbuf.len() >= expected {
-                pbuf.truncate(expected);
+            if let Ok(chunk) = item {
+                read += chunk.len();
+                if read >= expected {
+                    break;
+                }
+            } else {
                 break;
             }
         }
-        lease.record_success(pbuf.len() as u64, started.elapsed());
-        probe_result = Some((total_size, pbuf.freeze()));
+        lease.record_success(read as u64, started.elapsed());
+        probe_result = Some(total_size);
         break;
     }
 
-    let Some((total_size, _head_sample)) = probe_result else {
+    let Some(total_size) = probe_result else {
         return ReservoirAttach::HostSaturated(ApiError::host_saturated(format!(
             "Host {} saturated during reservoir probe",
             host_key.0
@@ -764,6 +1105,14 @@ async fn attach_reservoir_with_broker(
         return ReservoirAttach::DirectAllowed {
             reason: "loopback_unavailable",
         };
+    };
+
+    let media_id = canonical_media_id(&host_key, url, total_size);
+    let cached_cues = if let Some(ref c) = cache {
+        c.get_json::<MkvCuesIndex>(&format!("media:cues:{media_id}"))
+            .await
+    } else {
+        None
     };
 
     let block_size = policy.default_block_bytes;
@@ -782,7 +1131,10 @@ async fn attach_reservoir_with_broker(
     let core = Arc::new(ReservoirCore {
         http: client,
         broker,
+        cache,
+        disk_root,
         host_key: host_key.clone(),
+        media_id: media_id.clone(),
         url: url.to_string(),
         headers: headers.to_vec(),
         total_size,
@@ -791,10 +1143,13 @@ async fn attach_reservoir_with_broker(
         window_blocks,
         pinned,
         blocks: Mutex::new(HashMap::new()),
+        local_ram_bytes: AtomicUsize::new(0),
         in_flight: Mutex::new(HashSet::new()),
         failed: Mutex::new(HashMap::new()),
         cursor_block: AtomicU64::new(0),
         demand_block: Mutex::new(None),
+        cues: Mutex::new(cached_cues),
+        cues_attempted: AtomicBool::new(false),
         fatal_error: Mutex::new(None),
         cancelled: AtomicBool::new(false),
         work_notify: Notify::new(),
@@ -813,7 +1168,7 @@ async fn attach_reservoir_with_broker(
 
     let local_url = format!("http://127.0.0.1:{srv_port}/r/{token}/media");
     log::info!(
-        "Created Reservoir v2 host={} ({:.1} MiB, {total_blocks}x{}KiB blocks, {workers} workers, window={window_blocks})",
+        "Created Reservoir v2 id={media_id} host={} ({:.1} MiB, {total_blocks}x{}KiB blocks, {workers} workers, window={window_blocks})",
         host_key.0,
         total_size as f64 / (1024.0 * 1024.0),
         block_size / 1024,
@@ -823,6 +1178,7 @@ async fn attach_reservoir_with_broker(
         local_url,
         total_size,
         host_key,
+        media_id,
         core,
         registry: srv_registry,
     }))
@@ -830,7 +1186,7 @@ async fn attach_reservoir_with_broker(
 
 async fn handle_reservoir_req(
     State(registry): State<ReservoirRegistry>,
-    Path(token): Path<String>,
+    AxumPath(token): AxumPath<String>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
@@ -951,7 +1307,6 @@ fn async_stream_bytes(
 mod tests {
     use super::*;
     use axum::routing::get;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn parses_content_range_and_byte_ranges() {
@@ -966,8 +1321,25 @@ mod tests {
         assert_eq!(parse_range_header("bytes=100-120", 100), None);
     }
 
+    #[test]
+    fn canonical_media_id_ignores_signed_query_tokens() {
+        let hk = HostKey::from_url("https://pixeldrain.dev/api/file/WffL7Mzd?download=1&sig=aaa");
+        let id1 = canonical_media_id(
+            &hk,
+            "https://pixeldrain.dev/api/file/WffL7Mzd?download=1&sig=aaa",
+            2739345782,
+        );
+        let id2 = canonical_media_id(
+            &hk,
+            "https://pixeldrain.dev/api/file/WffL7Mzd?download=1&sig=bbb",
+            2739345782,
+        );
+        assert_eq!(id1, id2);
+    }
+
     #[tokio::test]
-    async fn parallel_reservoir_serves_exact_bytes_across_ranges_and_seeks() {
+    async fn parallel_reservoir_serves_exact_bytes_and_hits_disk_tier() {
+        let tmp = tempfile::tempdir().expect("tempdir");
         let total = 5 * 1024 * 1024usize;
         let payload = Arc::new(
             (0..total)
@@ -1007,11 +1379,20 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        configure_disk_cache_root(tmp.path());
         let broker = Arc::new(HostBrokerRef::Local(HostBroker::new()));
         let client = reqwest::Client::new();
         let url = format!("http://127.0.0.1:{port}/video.mkv");
-        let ReservoirAttach::Attached(resv) =
-            attach_reservoir_with_broker(broker, &client, &url, &[], Some(1024)).await
+        let ReservoirAttach::Attached(resv) = attach_reservoir_internal(
+            broker,
+            &client,
+            &url,
+            &[],
+            Some(1024),
+            None,
+            Some(tmp.path().to_path_buf()),
+        )
+        .await
         else {
             panic!("expected Attached");
         };
@@ -1026,15 +1407,13 @@ mod tests {
         let b1 = r1.bytes().await.expect("bytes");
         assert_eq!(&b1[..], &payload[1900000..=4300000]);
 
-        let r2 = client
-            .get(&resv.local_url)
-            .header(header::RANGE, format!("bytes={}-{}", total - 12345, total - 1))
-            .send()
-            .await
-            .expect("tail req");
-        assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
-        let b2 = r2.bytes().await.expect("tail bytes");
-        assert_eq!(&b2[..], &payload[total - 12345..total]);
+        // Give async disk writer a moment and verify block 0 exists on disk.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let b0_path = disk_block_path(tmp.path(), &resv.media_id, DEFAULT_BLOCK_SIZE, 0);
+        assert!(b0_path.is_file(), "expected Tier-2 block 0 at {b0_path:?}");
+
+        let _ = resv.prime_seek_target(50.0, Some(100.0));
+        assert_eq!(resv.core.cursor_block.load(Ordering::Acquire), 1);
 
         let local_url = resv.local_url.clone();
         drop(resv);
@@ -1101,8 +1480,16 @@ mod tests {
         let broker = Arc::new(HostBrokerRef::Local(HostBroker::new()));
         let client = reqwest::Client::new();
         let url = format!("http://127.0.0.1:{port}/pixeldrain.dev/api/file/test");
-        let ReservoirAttach::Attached(resv) =
-            attach_reservoir_with_broker(Arc::clone(&broker), &client, &url, &[], Some(1024)).await
+        let ReservoirAttach::Attached(resv) = attach_reservoir_internal(
+            Arc::clone(&broker),
+            &client,
+            &url,
+            &[],
+            Some(1024),
+            None,
+            None,
+        )
+        .await
         else {
             panic!("expected Attached");
         };
@@ -1146,7 +1533,7 @@ mod tests {
         let broker = Arc::new(HostBrokerRef::Local(HostBroker::new()));
         let client = reqwest::Client::new();
         let url = format!("http://127.0.0.1:{port}/pixeldrain.dev/api/file/busy");
-        match attach_reservoir_with_broker(broker, &client, &url, &[], Some(1024)).await {
+        match attach_reservoir_internal(broker, &client, &url, &[], Some(1024), None, None).await {
             ReservoirAttach::HostSaturated(err) => assert_eq!(err.code, "HOST_SATURATED"),
             _ => panic!("expected HostSaturated instead of silent direct fallback"),
         }

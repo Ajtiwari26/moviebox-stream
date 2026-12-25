@@ -3,6 +3,7 @@ pub mod cache;
 pub mod ffmpeg;
 pub mod firestore;
 pub mod host_broker;
+pub mod mkv_cues;
 pub mod ranking;
 pub mod relay;
 pub mod reservoir;
