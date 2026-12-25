@@ -39,7 +39,13 @@ import { formatTime } from "../../utils/format";
 import { parseThumbnailSpritesVtt, type ThumbnailCue, type VttCue } from "../../utils/vttParser";
 import { AudioSubtitleMenu, type UnifiedAudioOption } from "./AudioSubtitleMenu";
 import { EpisodesDrawer } from "./EpisodesDrawer";
-import { bufferedAhead, nextCeiling } from "./playbackPolicy";
+import {
+  bufferedAhead,
+  nextCeiling,
+  resolvedReloadCeiling,
+  shouldClearBufferForSwitch,
+  shouldResetStabilityOnWaiting,
+} from "./playbackPolicy";
 import { getDisplayTierHeight, QualitySelectorList } from "./QualityMenu";
 import { SeekbarWithPreview } from "./SeekbarWithPreview";
 import {
@@ -282,6 +288,11 @@ export function NetflixPlayer({
   const [variantTracks, setVariantTracks] = useState<shaka.extern.Track[]>([]);
   const ceilingRef = useRef(360);
   const stableSinceRef = useRef(0);
+  const seekPreserveRef = useRef<{
+    sessionId: string;
+    ceiling: number;
+    bandwidth: number | null;
+  } | null>(null);
   const [showSpinner, setShowSpinner] = useState(false);
   const [tapToStart, setTapToStart] = useState(false);
   const bufferExpandedRef = useRef(false);
@@ -475,6 +486,7 @@ export function NetflixPlayer({
     lastProgressRef.current = { time: nextResume, at: Date.now() };
 
     if (isNewSession) {
+      seekPreserveRef.current = null;
       setDuration(session.duration_secs ?? 0);
       setCurrentTime(nextResume);
       currentTimeRef.current = nextResume;
@@ -747,7 +759,7 @@ export function NetflixPlayer({
           defaultBandwidthEstimate: 350_000,
           useNetworkInformation: false,
           advanced: { fastHalfLife: 1.5, slowHalfLife: 3 },
-          clearBufferSwitch: isGeneratedHls,
+          clearBufferSwitch: false,
           safeMarginSwitch: 4,
           restrictions: { maxHeight: initialAbrMaxHeight },
           switchInterval: 2,
@@ -923,14 +935,28 @@ export function NetflixPlayer({
             ? (pendingSeekRef.current ?? (warmOffset > 1 ? warmOffset : 0))
             : (seekTarget ?? undefined);
         const mimeType = resolvedPlayUrl.includes(".m3u8") ? "application/vnd.apple.mpegurl" : undefined;
+        const preserved =
+          seekPreserveRef.current?.sessionId === session.session_id
+            ? seekPreserveRef.current
+            : null;
+        seekPreserveRef.current = null;
+        const loadMaxHeight = resolvedReloadCeiling(
+          Boolean(preserved),
+          initialAbrMaxHeight,
+          preserved?.ceiling ?? null,
+        );
         bufferExpandedRef.current = false;
         lastStepRef.current = 0;
-        ceilingRef.current = Number.isFinite(initialAbrMaxHeight) ? initialAbrMaxHeight : 2160;
-        stableSinceRef.current = 0;
+        ceilingRef.current = Number.isFinite(loadMaxHeight) ? loadMaxHeight : 2160;
+        stableSinceRef.current =
+          preserved && loadMaxHeight > initialAbrMaxHeight ? performance.now() - 1500 : 0;
         player.configure({
           preferredAudioLanguage: preferredAudioLangRef.current ?? "",
           preferredAudioLabel: preferredAudioLabelRef.current ?? "",
-          abr: { restrictions: { maxHeight: initialAbrMaxHeight } },
+          abr: {
+            restrictions: { maxHeight: loadMaxHeight },
+            ...(preserved?.bandwidth ? { defaultBandwidthEstimate: preserved.bandwidth } : {}),
+          },
           streaming: { bufferingGoal: 6, rebufferingGoal: 0.5 },
         });
         await player.load(resolvedPlayUrl, loadStartTime, mimeType);
@@ -1231,19 +1257,36 @@ export function NetflixPlayer({
             setCurrentTime(absoluteTarget);
             currentTimeRef.current = absoluteTarget;
             lastProgressRef.current = { time: relativeTarget, at: Date.now() };
-            if (res.action === "local" && res.generation === activeGeneration &&
-                !awaitingNewFrameRef.current && bufferedAhead(v.seekable, relativeTarget) > 0) {
-              v.currentTime = relativeTarget;
-              return;
+            if (res.action === "local" && res.generation === activeGeneration && !awaitingNewFrameRef.current) {
+              if (bufferedAhead(v.seekable, relativeTarget) > 0) {
+                v.currentTime = relativeTarget;
+                return;
+              }
+              // EVENT playlist refresh can lag FFmpeg on disk by 1-2s; wait briefly
+              // before falling back to player.load() so we keep the MSE buffer intact.
+              const waitDeadline = Date.now() + 2500;
+              while (Date.now() < waitDeadline) {
+                await new Promise((resolve) => window.setTimeout(resolve, 100));
+                if (stale()) return;
+                if (bufferedAhead(v.seekable, relativeTarget) > 0) {
+                  v.currentTime = relativeTarget;
+                  return;
+                }
+              }
             }
+            const statsBw = shakaRef.current?.getStats()?.estimatedBandwidth;
+            seekPreserveRef.current = {
+              sessionId: activeSessionId,
+              ceiling: ceilingRef.current,
+              bandwidth: statsBw && Number.isFinite(statsBw) && statsBw > 350_000 ? statsBw : null,
+            };
             pendingSeekRef.current = relativeTarget;
             awaitingNewFrameRef.current = true;
             switchedGeneration = true;
             setActiveGeneration(res.generation ?? activeGeneration);
             setStartOffset(res.start_offset_secs);
             setBufferedPct(0);
-            // A local result can be ahead of our last EVENT playlist refresh.
-            // Reload that generation at the target instead of seeking past its edge.
+            // Reload only when switching generations or if EVENT playlist refresh missed the target.
             setPlayUrl(`${res.master_url}${res.master_url.includes("?") ? "&" : "?"}epoch=${seq}`);
           } catch (err) {
             if (!stale()) {
@@ -1280,10 +1323,10 @@ export function NetflixPlayer({
 
   const skipBy = useCallback(
     (delta: number) => {
-      handleSeek(currentTime + delta);
+      handleSeek(currentTimeRef.current + delta);
       flashBadge(delta > 0 ? `+${delta}s` : `${delta}s`);
     },
-    [currentTime, flashBadge, handleSeek],
+    [flashBadge, handleSeek],
   );
 
   const toggleMute = useCallback(() => {
@@ -1891,9 +1934,15 @@ export function NetflixPlayer({
         target.bandwidth > 0 &&
         target.bandwidth * video.playbackRate <= player.getStats().estimatedBandwidth * 0.72;
       if (current.height > cap || canUpgrade) {
+        const clearBuffer = shouldClearBufferForSwitch(
+          current.height,
+          target.height ?? cap,
+          canUpgrade,
+          ahead,
+        );
         player.configure({ abr: { enabled: false } });
         try {
-          player.selectVariantTrack(target, ahead > 4, 3);
+          player.selectVariantTrack(target, clearBuffer, 3);
         } finally {
           player.configure({ abr: { enabled: true } });
         }
@@ -2244,8 +2293,11 @@ export function NetflixPlayer({
           setFatalError(null);
         }}
         onPause={() => setPlaying(false)}
-        onWaiting={() => {
-          stableSinceRef.current = 0;
+        onWaiting={(e) => {
+          const v = e.currentTarget;
+          if (shouldResetStabilityOnWaiting(v.seeking, bufferedAhead(v.buffered, v.currentTime))) {
+            stableSinceRef.current = 0;
+          }
           setBuffering(true);
         }}
         onPlaying={() => {
