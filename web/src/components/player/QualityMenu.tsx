@@ -67,7 +67,6 @@ function formatStreamDetails(s: StreamOption): string {
   const bytesLabel = formatBytes(s.size_bytes);
   if (bytesLabel) parts.push(bytesLabel);
   if (s.source_label && !redundant) parts.push(s.source_label);
-  if (s.is_preview_sample) parts.push("Sample");
   return parts.join(" · ");
 }
 

@@ -23,7 +23,7 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 export const PROVIDERS = [
-  { id: "moviebox", label: "MovieBox" },
+  { id: "moviebox", label: "Flix" },
   { id: "fourkhdhub", label: "4KHDHub" },
   { id: "dramachi", label: "Dramachi" },
   { id: "addons", label: "Addons" },

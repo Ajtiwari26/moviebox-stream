@@ -70,7 +70,7 @@ export function FavoritesPage() {
         <div>
           <h1 className="font-display text-2xl font-bold text-white">Favorites Library</h1>
           <p className="text-xs text-[#A1A1AA]">
-            Synced directly with MovieBox-Tui favorites.json
+            Your saved movies and series
           </p>
         </div>
       </div>

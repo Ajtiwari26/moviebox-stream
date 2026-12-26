@@ -1717,7 +1717,7 @@ export function NetflixPlayer({
     updateStyle,
   ]);
 
-  // Unified Audio Options merging Shaka manifest tracks + backend ffprobe audio + MovieBox dubs
+  // Unified Audio Options merging Shaka manifest tracks + backend ffprobe audio + Flix dubs
   const unifiedAudioOptions: UnifiedAudioOption[] = useMemo(() => {
     const items: UnifiedAudioOption[] = [];
     if (shakaAudioTracks.length > 0) {
@@ -2633,12 +2633,6 @@ export function NetflixPlayer({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {session.is_preview_sample && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 font-mono-tech text-[11px] font-medium text-amber-200 backdrop-blur-sm">
-              <AlertTriangle className="h-3 w-3" />
-              Sample
-            </span>
-          )}
           {isCompact && (
             <>
               <button

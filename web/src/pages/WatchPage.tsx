@@ -25,9 +25,9 @@ function isH264Stream(s: StreamOption): boolean {
 }
 
 function rankStreams(streams: StreamOption[]): StreamOption[] {
-  return [...streams].sort((a, b) => {
-    const sampleDiff = Number(a.is_preview_sample) - Number(b.is_preview_sample);
-    if (sampleDiff !== 0) return sampleDiff;
+  return streams
+    .filter((s) => !s.is_preview_sample)
+    .sort((a, b) => {
     const ha = parseQualityHeight(a.quality);
     const hb = parseQualityHeight(b.quality);
     // Prefer 720p-1080p H.264 for fast cold-start Auto playback; explicit 2160p picks stay available.
@@ -44,10 +44,8 @@ function rankStreams(streams: StreamOption[]): StreamOption[] {
 function sortFallbackKeys(streams: StreamOption[], target: StreamOption): string[] {
   const targetH = parseQualityHeight(target.quality) || 1080;
   return streams
-    .filter((s) => s.release_key !== target.release_key)
+    .filter((s) => !s.is_preview_sample && s.release_key !== target.release_key)
     .sort((a, b) => {
-      const sampleDiff = Number(a.is_preview_sample) - Number(b.is_preview_sample);
-      if (sampleDiff !== 0) return sampleDiff;
       const ha = parseQualityHeight(a.quality) || 1080;
       const hb = parseQualityHeight(b.quality) || 1080;
       // Never jump UP to a higher resolution (e.g. 2160p) before trying <= targetHeight releases.
@@ -288,18 +286,22 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         isSeries: isSeriesFb,
       });
       if (cancelled) return;
-      setAvailableStreams(rankStreams(streamRes.streams));
+      const rankedStreams = rankStreams(streamRes.streams);
+      setAvailableStreams(rankedStreams);
 
       const targetStream =
-        streamRes.streams.find((s) => s.release_key === initReleaseKey) ??
-        streamRes.streams.find((s) => s.filename === initStreamFilename) ??
-        rankStreams(streamRes.streams)[0];
+        rankedStreams.find((s) => s.release_key === initReleaseKey) ??
+        rankedStreams.find((s) => s.filename === initStreamFilename) ??
+        rankedStreams[0];
 
       if (!targetStream) {
-        throw new Error(streamRes.warning ?? "No playable streams found for this episode");
+        throw new Error(
+          streamRes.warning ??
+            "Full stream is not available from this source yet. Try switching to 4KHDHub.",
+        );
       }
 
-      const fallbackKeys = sortFallbackKeys(streamRes.streams, targetStream);
+      const fallbackKeys = sortFallbackKeys(rankedStreams, targetStream);
 
       const resumeSecs =
         initResumeAt > 0
@@ -605,17 +607,51 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
   }
 
   if (error || !session || !sessionMatchesRoute) {
+    const searchQuery = (details?.title ?? initialTitleParam).trim();
+    const canTryFourK = !tvRelayKey && !dlId && provider !== "fourkhdhub" && Boolean(searchQuery);
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-[#0B0B0F] px-6 text-center text-white">
+        {switchNotice && (
+          <div className="rounded-xl border border-amber-500/40 bg-black/85 px-4 py-2 text-xs font-medium text-amber-200">
+            {switchNotice}
+          </div>
+        )}
         <p className="max-w-lg text-lg font-semibold text-red-400">{error ?? "Stream unavailable"}</p>
-        <button
-          type="button"
-          onClick={() => navigate(-1)}
-          className="inline-flex items-center gap-2 rounded-xl bg-white/10 px-5 py-2.5 text-sm font-medium text-white hover:bg-white/20"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Back
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          {canTryFourK && (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await api.search("fourkhdhub", searchQuery);
+                  const first = res.items.find(
+                    (it) => it.title.toLowerCase() === searchQuery.toLowerCase(),
+                  ) ?? res.items[0];
+                  if (first) {
+                    navigate(
+                      `/details/fourkhdhub/${encodeURIComponent(first.id)}`,
+                    );
+                  } else {
+                    showSwitchNotice(`No match for "${searchQuery}" on 4KHDHub`);
+                  }
+                } catch {
+                  showSwitchNotice("Could not search 4KHDHub right now");
+                }
+              }}
+              className="inline-flex items-center gap-2 rounded-xl bg-[#E50914] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#f4121e]"
+            >
+              Find on 4KHDHub
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => navigate(-1)}
+            className="inline-flex items-center gap-2 rounded-xl bg-white/10 px-5 py-2.5 text-sm font-medium text-white hover:bg-white/20"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back
+          </button>
+        </div>
       </div>
     );
   }

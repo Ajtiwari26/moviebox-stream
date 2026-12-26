@@ -275,7 +275,7 @@ export function SettingsModal({ account, open, onClose, onAccountChanged }: Sett
             <div>
               <label className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">
                 <FolderDown className="h-4 w-4 text-[#E50914]" />
-                Download Directory (Shared with MovieBox-TUI CLI)
+                Download Directory
               </label>
               <div className="mt-2 flex gap-2">
                 <input

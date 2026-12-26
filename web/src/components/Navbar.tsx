@@ -33,11 +33,11 @@ export function Navbar({
         <div className="flex min-w-0 items-center gap-3 xl:gap-6">
           <NavLink to="/" className="flex items-center gap-2.5">
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#E50914] font-display text-lg font-extrabold tracking-tight text-white shadow-lg shadow-[#E50914]/30">
-              M
+              F
             </span>
             <div className="hidden leading-none min-[380px]:block">
               <span className="font-display text-base font-bold tracking-wide text-white">
-                MOVIEBOX
+                FLIX
               </span>
               <span className="ml-1.5 rounded bg-white/10 px-1.5 py-0.5 font-mono-tech text-[10px] font-semibold uppercase tracking-wider text-[#E50914]">
                 STREAM

@@ -641,6 +641,14 @@ async fn prepare_play(
         }
 
         let mut loaded = loaded;
+        loaded.streams.retain(|s| !s.is_preview_sample);
+        if loaded.streams.is_empty() {
+            return Err(ApiError::not_found(
+                loaded
+                    .warning
+                    .unwrap_or_else(|| "Full stream is not available from this source yet. Try switching to 4KHDHub.".to_string()),
+            ));
+        }
         loaded.streams.sort_by_key(source_rank);
         let chosen_idx = preferred_filename.as_deref()
             .filter(|name| !name.is_empty())
@@ -1392,7 +1400,12 @@ async fn prepare_from_target(
     let is_local_file = target.is_local_file;
     let init_timeout = target.init_timeout;
 
-    let is_preview_sample = source_url.contains("/preview/");
+    let is_preview_sample = source_url.to_ascii_lowercase().contains("/preview/");
+    if is_preview_sample {
+        return Err(ApiError::not_found(
+            "Full stream is not available from this source yet (only a short preview exists). Try switching to 4KHDHub.",
+        ));
+    }
     let lower = source_url
         .split(['?', '#'])
         .next()

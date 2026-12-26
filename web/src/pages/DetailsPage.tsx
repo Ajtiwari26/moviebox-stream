@@ -512,7 +512,7 @@ export function DetailsPage({ viewer }: { viewer: boolean }) {
               </div>
             )}
 
-            {/* MovieBox Audio Dubs */}
+            {/* Flix Audio Dubs */}
             {details.dubs.length > 0 && (
               <div className="pt-2">
                 <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#A1A1AA]">

@@ -80,7 +80,7 @@ export function LiveTvPage({ viewer }: { viewer: boolean }) {
           <div>
             <h1 className="font-display text-2xl font-bold text-white">Live TV</h1>
             <p className="text-xs text-[#A1A1AA]">
-              M3U / M3U8 playlists shared with MovieBox-Tui config
+              M3U / M3U8 playlists synced with your account
             </p>
           </div>
         </div>

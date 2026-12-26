@@ -45,7 +45,7 @@ export function AuthGate({ status, onAuthenticated }: AuthGateProps) {
             <Lock className="h-5 w-5" />
           </span>
           <div>
-            <h1 className="font-display text-xl font-bold text-white">MovieBox Stream Studio</h1>
+            <h1 className="font-display text-xl font-bold text-white">Flix Stream Studio</h1>
             <p className="text-xs text-[#A1A1AA]">Sign in to continue watching</p>
           </div>
         </div>
@@ -71,7 +71,7 @@ export function AuthGate({ status, onAuthenticated }: AuthGateProps) {
                   autoFocus={!configured}
                   value={token}
                   onChange={(e) => setToken(e.target.value)}
-                  placeholder="Paste MOVIEBOX_API_TOKEN"
+                  placeholder="Paste admin access token"
                   className="w-full rounded-xl border border-white/15 bg-[#0B0B0F] px-4 py-3 text-sm text-white placeholder-[#71717A] outline-none transition-colors focus:border-[#E50914]"
                 />
               </div>

@@ -305,7 +305,7 @@ async fn home(
             Vec::new(),
             Vec::new(),
             None,
-            Some("MovieBox provider is disabled in settings.".to_string()),
+            Some("Flix provider is disabled in settings.".to_string()),
         )
     } else if let Some(cached) = cached_catalog {
         (
@@ -824,9 +824,14 @@ pub async fn load_streams_cached(
     };
 
     let mut stream_dtos = Vec::with_capacity(payload.releases.len());
+    let mut skipped_preview_samples = 0usize;
     for (idx, rel) in payload.releases.iter().enumerate() {
         let first_mirror = rel.mirrors.first();
         let direct_url = first_mirror.map(|m| m.resolver_url.as_str()).unwrap_or("");
+        if direct_url.to_ascii_lowercase().contains("/preview/") {
+            skipped_preview_samples += 1;
+            continue;
+        }
 
         let release_key = make_relay_key(&format!(
             "{}::{}::{}::{}::{}::{}",
@@ -880,7 +885,7 @@ pub async fn load_streams_cached(
             None
         };
 
-        let is_preview_sample = direct_url.contains("/preview/");
+        let is_preview_sample = false;
         stream_dtos.push(StreamOptionDto {
             release_key,
             provider: provider.cache_key().to_string(),
@@ -925,10 +930,19 @@ pub async fn load_streams_cached(
         });
     }
 
+    let warning = if stream_dtos.is_empty() && skipped_preview_samples > 0 {
+        Some(
+            "Full stream is not available from this source yet (only a short preview exists). Try switching to 4KHDHub."
+                .to_string(),
+        )
+    } else {
+        payload.warning
+    };
+
     Ok(StreamsResponse {
         streams: stream_dtos,
         subtitles: subtitle_dtos,
-        warning: payload.warning,
+        warning,
     })
 }
 

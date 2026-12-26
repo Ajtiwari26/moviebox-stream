@@ -17,7 +17,7 @@ export function HeroBanner({ item }: HeroBannerProps) {
         <div className="max-w-2xl">
           <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E50914]/30 bg-[#E50914]/10 px-3 py-1 font-mono-tech text-xs font-semibold text-[#E50914]">
             <Sparkles className="h-3.5 w-3.5" />
-            MOVIEBOX STREAM STUDIO
+            FLIX STREAM STUDIO
           </span>
           <h1 className="mt-4 font-display text-3xl font-extrabold tracking-tight text-white md:text-5xl">
             Cinema-Grade Local Streaming.
