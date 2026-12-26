@@ -11,6 +11,8 @@ import type {
   TitleDetailsResponse,
 } from "../types/api";
 import { NetflixPlayer } from "../components/player/NetflixPlayer";
+import { pickExactTitleMatches } from "../components/player/sourceFallback";
+import { providerLabel } from "../utils/format";
 
 function parseQualityHeight(quality: string): number {
   const q = quality.toLowerCase();
@@ -88,12 +90,14 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
   const [selectedHeight, setSelectedHeight] = useState<number | null>(null);
   const [qualityLocked, setQualityLocked] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingStatus, setLoadingStatus] = useState<string | null>(null);
   const [switchingStream, setSwitchingStream] = useState(false);
   const [switchNotice, setSwitchNotice] = useState<string | null>(null);
   const [resumeOverrideSecs, setResumeOverrideSecs] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const lastSkipKeyRef = useRef<string>("");
   const activeSessionIdRef = useRef<string | null>(null);
+  const activeStreamSourceRef = useRef<{ provider: string; subjectId: string } | null>(null);
   const routeGenRef = useRef(0);
   const switchNoticeTimerRef = useRef<number | null>(null);
   const searchParamsRef = useRef(searchParams);
@@ -126,7 +130,9 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
     let cancelled = false;
     routeGenRef.current += 1;
     setLoading(true);
+    setLoadingStatus(null);
     setError(null);
+    activeStreamSourceRef.current = null;
     setSwitchingStream(false);
     setSwitchNotice(null);
     setResumeOverrideSecs(null);
@@ -295,9 +301,87 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         rankedStreams[0];
 
       if (!targetStream) {
+        // Auto-resolve full episode/movie from alternate sources when the primary provider
+        // only has a short preview sample or no playable releases.
+        const searchTitle = td.details.title.trim();
+        if (!tvRelayKey && !dlId && searchTitle) {
+          const altProviders = ["fourkhdhub", "dramachi"].filter((p) => p !== provider);
+          for (const altProvider of altProviders) {
+            if (cancelled) return;
+            setLoadingStatus(`Finding full ${isSeriesFb ? "episode" : "movie"} on ${providerLabel(altProvider)}…`);
+            try {
+              const searchRes = await api.search(altProvider, searchTitle);
+              if (cancelled) return;
+              const matches = pickExactTitleMatches(
+                searchRes.items,
+                searchTitle,
+                td.details.year,
+                isSeriesFb,
+              ).slice(0, 3);
+              for (const match of matches) {
+                if (cancelled) return;
+                const altStreamsRes = await api.getStreams(altProvider, match.id, {
+                  season: effSeasonFb,
+                  episode: effEpisodeFb,
+                  isSeries: isSeriesFb,
+                });
+                if (cancelled) return;
+                const altRanked = rankStreams(altStreamsRes.streams);
+                const altTarget = altRanked[0];
+                if (!altTarget) continue;
+                try {
+                  const resumeSecsAlt =
+                    initResumeAt > 0
+                      ? initResumeAt
+                      : td.resume &&
+                          !td.resume.completed &&
+                          td.resume.season === effSeasonFb &&
+                          td.resume.episode === effEpisodeFb &&
+                          td.resume.progress_seconds > 10
+                        ? td.resume.progress_seconds
+                        : 0;
+                  const altPrep = await api.preparePlay({
+                    release_key: altTarget.release_key,
+                    fallback_release_keys: sortFallbackKeys(altRanked, altTarget),
+                    provider: altProvider,
+                    subject_id: match.id,
+                    title: td.details.title,
+                    cover_url: td.details.poster_url,
+                    is_series: isSeriesFb,
+                    release_year: td.details.year,
+                    season: effSeasonFb,
+                    episode: effEpisodeFb,
+                    start_secs: resumeSecsAlt,
+                  });
+                  if (cancelled) {
+                    api.stopPlayerSession(altPrep.session_id);
+                    return;
+                  }
+                  activeSessionIdRef.current = altPrep.session_id;
+                  activeStreamSourceRef.current = { provider: altProvider, subjectId: match.id };
+                  setAvailableStreams(altRanked);
+                  setLoadedRouteKey(routeKey);
+                  setSession(altPrep);
+                  setExternalSubtitles(
+                    streamRes.subtitles.length > 0 ? streamRes.subtitles : altStreamsRes.subtitles,
+                  );
+                  setEmbeddedSubtitles(altPrep.embedded_subtitles);
+                  showSwitchNotice(
+                    `Playing full ${isSeriesFb ? "episode" : "movie"} from ${providerLabel(altProvider)}`,
+                  );
+                  return;
+                } catch {
+                  // Mirror failed on this alternate source; try next candidate or provider.
+                }
+              }
+            } catch {
+              // Alternate provider search unavailable; continue fallback chain.
+            }
+          }
+        }
         throw new Error(
           streamRes.warning ??
-            "Full stream is not available from this source yet. Try switching to 4KHDHub.",
+            "Full stream is not available from this source yet. Try switching to another source.",
         );
       }
 
@@ -395,8 +479,8 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         const prep = await api.preparePlay({
           release_key: nextStream.release_key,
           fallback_release_keys: fallbackKeys,
-          provider,
-          subject_id: td.details.id.value,
+          provider: activeStreamSourceRef.current?.provider ?? provider,
+          subject_id: activeStreamSourceRef.current?.subjectId ?? td.details.id.value,
           title: td.details.title,
           cover_url: td.details.poster_url,
           is_series: isSeriesNow,
@@ -471,8 +555,8 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         const prep = await api.preparePlay({
           release_key: activeKey,
           fallback_release_keys: fallbackKeys,
-          provider,
-          subject_id: td?.details.id.value ?? id,
+          provider: activeStreamSourceRef.current?.provider ?? provider,
+          subject_id: activeStreamSourceRef.current?.subjectId ?? td?.details.id.value ?? id,
           title: td?.details.title ?? (initialTitleParam || undefined),
           cover_url: td?.details.poster_url,
           is_series: isSeriesNow,
@@ -600,7 +684,7 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
       <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-black text-white">
         <Loader2 className="h-10 w-10 animate-spin text-[#E50914]" />
         <p className="font-mono-tech text-sm text-[#A1A1AA]">
-          {initialTitleParam || "Starting playback…"}
+          {loadingStatus || initialTitleParam || "Starting playback…"}
         </p>
       </div>
     );
