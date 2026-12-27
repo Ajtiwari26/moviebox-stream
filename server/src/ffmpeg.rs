@@ -15,7 +15,7 @@ use crate::state::{
     ApiError, AppState, TranscodeAudioTrack, TranscodeSession, TranscodeSubtitleTrack,
 };
 
-const SESSION_IDLE_TIMEOUT_SECS: u64 = 120;
+const SESSION_IDLE_TIMEOUT_SECS: u64 = 900;
 const MAX_CONCURRENT_TRANSCODES: usize = 6;
 const OLD_GEN_CLEANUP_DELAY_SECS: u64 = 10;
 

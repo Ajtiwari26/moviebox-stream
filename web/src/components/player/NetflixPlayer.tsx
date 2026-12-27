@@ -178,6 +178,7 @@ export function NetflixPlayer({
   const awaitingNewFrameRef = useRef(false);
   const frameCallbackIdRef = useRef<number | null>(null);
   const sessionIdRef = useRef(session.session_id);
+  sessionIdRef.current = session.session_id;
   const prevSessionIdRef = useRef<string | null>(session.session_id);
   const startedThumbJobIdsRef = useRef<Set<string>>(new Set());
   const thumbCuesRef = useRef<ThumbnailCue[]>([]);
@@ -216,6 +217,17 @@ export function NetflixPlayer({
   const sessionOffsetRef = useRef(session.start_offset_secs);
   const autoFailoverCountRef = useRef(0);
   const seekingTranscodeRef = useRef(false);
+  const switchingStreamRef = useRef(switchingStream);
+  const wasSwitchingRef = useRef(false);
+  switchingStreamRef.current = switchingStream;
+  const reconnectStateRef = useRef<{ count: number; windowStart: number }>({
+    count: 0,
+    windowStart: 0,
+  });
+  const hiddenAtRef = useRef<number | null>(null);
+  const needsReconnectOnVisibleRef = useRef(false);
+  const reconnectCurrentStreamRef = useRef<(reason?: string) => boolean>(() => false);
+  const [reconnecting, setReconnecting] = useState(false);
 
   const [playUrl, setPlayUrl] = useState(session.play_url);
   const playUrlRef = useRef(playUrl);
@@ -482,6 +494,8 @@ export function NetflixPlayer({
     setShakaTextTracks([]);
     seekingTranscodeRef.current = false;
     setSeekingLabel(null);
+    setReconnecting(false);
+    needsReconnectOnVisibleRef.current = false;
     setTapToStart(false);
     lastProgressRef.current = { time: nextResume, at: Date.now() };
 
@@ -799,11 +813,20 @@ export function NetflixPlayer({
         if (code === 7000 || seekingTranscodeRef.current) return;
         // Only fall back to native playback on fatal Shaka errors (severity === 2 / CRITICAL).
         if (mounted && myGen === mountGenRef.current && severity === 2) {
+          // For server-generated HLS sessions, feeding a dead/expired master.m3u8 JSON 404
+          // into Chrome's native <video> triggers DEMUXER_ERROR_COULD_NOT_PARSE. Reconnect instead.
+          if (isGeneratedHls && reconnectCurrentStreamRef.current("Session expired — reconnecting…")) {
+            return;
+          }
           setPlayerError(
             errDetail?.message ??
               (code !== undefined ? `Shaka error ${code}` : "Playback error"),
           );
-          loadDirectFallback(apiUrl(playUrlRef.current));
+          if (!isGeneratedHls) {
+            loadDirectFallback(apiUrl(playUrlRef.current));
+          } else {
+            setFatalError("Stream session expired. Tap Reconnect to resume where you left off.");
+          }
         }
       };
 
@@ -1137,9 +1160,82 @@ export function NetflixPlayer({
     revealHud();
   }, [persistProgress, revealHud]);
 
+  const reconnectCurrentStream = useCallback(
+    (reason = "Reconnecting stream…"): boolean => {
+      if (switchingStreamRef.current || seekingTranscodeRef.current || !onSelectStream) {
+        return false;
+      }
+      if (document.hidden) {
+        needsReconnectOnVisibleRef.current = true;
+        return true;
+      }
+      const now = Date.now();
+      const state = reconnectStateRef.current;
+      if (now - state.windowStart > 30_000) {
+        state.count = 0;
+        state.windowStart = now;
+      }
+      if (state.count >= 2) {
+        return false;
+      }
+      const targetStream =
+        streams.find((s) => s.release_key === activeReleaseKey) ??
+        streams.find((s) => !s.is_preview_sample);
+      if (!targetStream) return false;
+      state.count += 1;
+      needsReconnectOnVisibleRef.current = false;
+      setFatalError(null);
+      setPlayerError(null);
+      setReconnecting(true);
+      flashBadge(reason);
+      onSelectStream(targetStream, currentTimeRef.current);
+      return true;
+    },
+    [activeReleaseKey, flashBadge, onSelectStream, streams],
+  );
+  reconnectCurrentStreamRef.current = reconnectCurrentStream;
+
+  useEffect(() => {
+    if (wasSwitchingRef.current && !switchingStream) {
+      setReconnecting(false);
+    }
+    wasSwitchingRef.current = switchingStream;
+  }, [switchingStream]);
+
+  // Recover gracefully when returning to a tab/screen after pausing or backgrounding.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      const hiddenMs = hiddenAtRef.current !== null ? Date.now() - hiddenAtRef.current : 0;
+      hiddenAtRef.current = null;
+      if (needsReconnectOnVisibleRef.current) {
+        needsReconnectOnVisibleRef.current = false;
+        reconnectCurrentStreamRef.current("Reconnecting stream…");
+        return;
+      }
+      if (session.mode === "hls_transcode" && hiddenMs >= 45_000 && !switchingStreamRef.current) {
+        const sid = session.session_id;
+        void api.getPlayerStatus(sid).catch(() => {
+          if (sessionIdRef.current === sid) {
+            reconnectCurrentStreamRef.current("Reconnecting stream…");
+          }
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [session.mode, session.session_id]);
+
   const triggerMirrorFailover = useCallback(
     (reason: string): boolean => {
       if (switchingStream || seekingTranscodeRef.current) return false;
+      // On single-mirror streams or expired HLS sessions, reconnect the same stream first.
+      if (session.mode === "hls_transcode" && reconnectCurrentStream("Reconnecting stream…")) {
+        return true;
+      }
       if (activeReleaseKey) {
         triedReleaseKeysRef.current.add(activeReleaseKey);
       }
@@ -1159,10 +1255,13 @@ export function NetflixPlayer({
         onSelectStream(nextAlt, currentTimeRef.current);
         return true;
       }
+      if (reconnectCurrentStream("Reconnecting stream…")) {
+        return true;
+      }
       setFatalError(reason);
       return false;
     },
-    [activeReleaseKey, flashBadge, onSelectStream, streams, switchingStream],
+    [activeReleaseKey, flashBadge, onSelectStream, reconnectCurrentStream, session.mode, streams, switchingStream],
   );
 
   // Bounded 20s no-progress stall watchdog while expecting playback.
@@ -2527,11 +2626,15 @@ export function NetflixPlayer({
       )}
 
       {/* Buffering Indicator */}
-      {(showSpinner || switchingStream || seekingLabel) && !fatalError && (
+      {(showSpinner || switchingStream || reconnecting || seekingLabel) && !fatalError && (
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
           <div className="flex items-center gap-2.5 rounded-full bg-black/65 px-5 py-2.5 text-sm font-medium text-white backdrop-blur-md">
             <Loader2 className="h-5 w-5 animate-spin text-[#E50914]" />
-            {switchingStream ? "Switching quality…" : seekingLabel ?? "Buffering…"}
+            {reconnecting
+              ? "Reconnecting…"
+              : switchingStream
+                ? "Switching quality…"
+                : seekingLabel ?? "Buffering…"}
           </div>
         </div>
       )}
@@ -2547,22 +2650,44 @@ export function NetflixPlayer({
             <p className="mt-1.5 text-sm text-[#A1A1AA]">{fatalError}</p>
             {streams.length > 0 && onSelectStream && (
               <div className="mt-4 space-y-2 text-left">
-                <p className="text-xs font-semibold uppercase tracking-wider text-[#71717A]">
-                  Try Another Mirror
-                </p>
-                {streams.map((s) => (
+                {streams.some((s) => s.release_key === activeReleaseKey) && (
                   <button
-                    key={s.release_key}
                     type="button"
-                    onClick={() => onSelectStream(s, currentTimeRef.current)}
-                    className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-[#0B0B0F] px-3.5 py-2 text-xs text-white hover:border-[#E50914]"
+                    onClick={() => {
+                      const active = streams.find((s) => s.release_key === activeReleaseKey);
+                      if (!active) return;
+                      reconnectStateRef.current = { count: 0, windowStart: 0 };
+                      setFatalError(null);
+                      setReconnecting(true);
+                      onSelectStream(active, currentTimeRef.current);
+                    }}
+                    className="mb-2 flex w-full items-center justify-center gap-2 rounded-xl bg-[#E50914] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#f4121e]"
                   >
-                    <span className="truncate pr-2 font-medium">{s.source_label}</span>
-                    <span className="rounded bg-[#E50914] px-2 py-0.5 font-mono-tech text-[10px] font-bold">
-                      {s.quality}
-                    </span>
+                    Reconnect &amp; Resume
                   </button>
-                ))}
+                )}
+                {streams.some((s) => s.release_key !== activeReleaseKey) && (
+                  <>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#71717A]">
+                      Try Another Mirror
+                    </p>
+                    {streams
+                      .filter((s) => s.release_key !== activeReleaseKey)
+                      .map((s) => (
+                        <button
+                          key={s.release_key}
+                          type="button"
+                          onClick={() => onSelectStream(s, currentTimeRef.current)}
+                          className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-[#0B0B0F] px-3.5 py-2 text-xs text-white hover:border-[#E50914]"
+                        >
+                          <span className="truncate pr-2 font-medium">{s.source_label}</span>
+                          <span className="rounded bg-[#E50914] px-2 py-0.5 font-mono-tech text-[10px] font-bold">
+                            {s.quality}
+                          </span>
+                        </button>
+                      ))}
+                  </>
+                )}
               </div>
             )}
             <button

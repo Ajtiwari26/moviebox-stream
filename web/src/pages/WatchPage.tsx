@@ -433,7 +433,9 @@ export function WatchPage({ viewer = false }: { viewer?: boolean }) {
         if (!cancelled) setLoading(false);
       });
 
-    const handlePageHide = () => {
+    const handlePageHide = (ev: PageTransitionEvent) => {
+      // Keep the backend HLS session alive across mobile app-switches / bfcache suspends.
+      if (ev.persisted) return;
       if (activeSessionIdRef.current) {
         api.stopPlayerSession(activeSessionIdRef.current);
         activeSessionIdRef.current = null;
